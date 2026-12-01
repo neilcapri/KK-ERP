@@ -4,7 +4,7 @@ import { useAuth } from '../context/AuthContext'
 import * as XLSX from 'xlsx-js-style'
 import JSZip from 'jszip'
 import { PACK_SIZE, TRAY_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
-import { AI_MODEL } from '../lib/aiModel'
+import { AI_MODEL, replyText } from '../lib/aiModel'
 
 const STATUS_COLORS = { order_sheet: 'green', archived: 'purple' }
 const STATUS_LABELS = { order_sheet: 'Active', archived: 'Archived' }
@@ -1162,7 +1162,7 @@ async function readOrderWithAI(content, products, customerName = '', isImage = f
   const response = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: API_HEADERS, body: JSON.stringify({ model: AI_MODEL, max_tokens: 2000, messages }) })
   const data = await response.json()
   if (!response.ok) throw new Error('API ' + response.status + ': ' + JSON.stringify(data))
-  const text = data.content?.[0]?.text?.trim()
+  const text = replyText(data)
   if (!text) throw new Error('Empty response from AI. Please try again.')
   let cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim()
   const arrayMatch = cleaned.match(/\[[\s\S]*\]/)

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
+import { AI_MODEL } from '../lib/aiModel'
 
 // Pack sizes (PACK_SIZE) and the "made from another product's stock" links
 // (STOCK_ALIAS) used to be hard-coded here and kept manually in sync with Orders.jsx.
@@ -397,7 +398,7 @@ export default function Dispatch() {
             'anthropic-version': '2023-06-01',
             'anthropic-dangerous-direct-browser-access': 'true'
           },
-          body: JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 4000, system: AI_PROMPT, messages: [{ role: 'user', content }] })
+          body: JSON.stringify({ model: AI_MODEL, max_tokens: 4000, system: AI_PROMPT, messages: [{ role: 'user', content }] })
         })
         const data = await res.json()
         if (data.error) return { error: data.error.message }

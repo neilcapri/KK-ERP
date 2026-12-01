@@ -4,6 +4,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import Financials from './Financials'
 import { PACK_SIZE, loadProductConfig } from '../lib/productConfig'
+import { AI_MODEL } from '../lib/aiModel'
 
 const API_HEADERS = {
   'Content-Type': 'application/json',
@@ -142,7 +143,7 @@ export function Sourcing() {
         method: 'POST',
         headers: API_HEADERS,
         body: JSON.stringify({
-          model: 'claude-sonnet-4-5-20251001',
+          model: AI_MODEL,
           max_tokens: 200,
           messages: [{
             role: 'user',

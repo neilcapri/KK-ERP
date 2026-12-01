@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { supabase } from '../lib/supabase'
-import { AI_MODEL } from '../lib/aiModel'
+import { AI_MODEL, replyText } from '../lib/aiModel'
 
 export default function ChatWidget() {
   const [open, setOpen] = useState(false)
@@ -85,7 +85,7 @@ Answer questions concisely and helpfully. Use the data above to give specific, a
       })
 
       const data = await res.json()
-      const reply = data.content?.[0]?.text || 'Sorry, I could not get a response.'
+      const reply = replyText(data) || (data.error?.message ? 'Error: ' + data.error.message : '') || 'Sorry, I could not get a response.'
       setMessages(m => [...m, { role: 'assistant', content: reply }])
     } catch (err) {
       setMessages(m => [...m, { role: 'assistant', content: 'Error: ' + err.message }])

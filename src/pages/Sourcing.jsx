@@ -4,7 +4,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import Financials from './Financials'
 import { PACK_SIZE, loadProductConfig } from '../lib/productConfig'
-import { AI_MODEL } from '../lib/aiModel'
+import { AI_MODEL, replyText } from '../lib/aiModel'
 
 const API_HEADERS = {
   'Content-Type': 'application/json',
@@ -155,7 +155,7 @@ export function Sourcing() {
         })
       })
       const data = await response.json()
-      const text = data.content?.[0]?.text?.trim()
+      const text = replyText(data)
       if (text && text !== 'NOTFOUND') {
         setLotOCR(text)
         setForm(f => ({ ...f, lot_number: text }))

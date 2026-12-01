@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import * as XLSX from 'xlsx-js-style'
 import { supabase } from '../lib/supabase'
 import { LABOUR_PCT_OF_PRICE, SHIPPING_PCT_OF_PRICE, OTHER_PCT_OF_PRICE } from '../lib/costingAssumptions'
+import { AI_MODEL } from '../lib/aiModel'
 
 const EXPENSE_CATEGORIES = [
   'Raw Materials', 'Packaging', 'Kitchen Supplies', 'Rent / Utilities', 'Insurance',
@@ -494,7 +495,7 @@ Reply with ONLY one JSON object, no markdown, no commentary:
           'anthropic-dangerous-direct-browser-access': 'true',
         },
         body: JSON.stringify({
-          model: 'claude-sonnet-4-5',
+          model: AI_MODEL,
           max_tokens: 1500,
           messages: [{ role: 'user', content: [block, { type: 'text', text: RECEIPT_PROMPT() }] }],
         }),

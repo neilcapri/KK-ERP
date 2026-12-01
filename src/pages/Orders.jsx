@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext'
 import * as XLSX from 'xlsx-js-style'
 import JSZip from 'jszip'
 import { PACK_SIZE, TRAY_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
+import { AI_MODEL } from '../lib/aiModel'
 
 const STATUS_COLORS = { order_sheet: 'green', archived: 'purple' }
 const STATUS_LABELS = { order_sheet: 'Active', archived: 'Archived' }
@@ -1158,7 +1159,7 @@ async function readOrderWithAI(content, products, customerName = '', isImage = f
   const messages = isImage
     ? [{ role: 'user', content: [isPDF ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: content } } : { type: 'image', source: { type: 'base64', media_type: fileType, data: content } }, { type: 'text', text: prompt }] }]
     : [{ role: 'user', content: 'This is a customer order:\n\n' + content + '\n\n' + prompt }]
-  const response = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: API_HEADERS, body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 2000, messages }) })
+  const response = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: API_HEADERS, body: JSON.stringify({ model: AI_MODEL, max_tokens: 2000, messages }) })
   const data = await response.json()
   if (!response.ok) throw new Error('API ' + response.status + ': ' + JSON.stringify(data))
   const text = data.content?.[0]?.text?.trim()

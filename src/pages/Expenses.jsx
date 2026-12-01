@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import * as XLSX from 'xlsx-js-style'
 import { supabase } from '../lib/supabase'
 import { LABOUR_PCT_OF_PRICE, SHIPPING_PCT_OF_PRICE, OTHER_PCT_OF_PRICE } from '../lib/costingAssumptions'
-import { AI_MODEL } from '../lib/aiModel'
+import { AI_MODEL, replyText } from '../lib/aiModel'
 
 const EXPENSE_CATEGORIES = [
   'Raw Materials', 'Packaging', 'Kitchen Supplies', 'Rent / Utilities', 'Insurance',
@@ -502,7 +502,7 @@ Reply with ONLY one JSON object, no markdown, no commentary:
       })
       const data = await resp.json().catch(() => ({}))
       if (!resp.ok) return fail(data?.error?.message || `AI request failed (${resp.status})`)
-      const text = data.content?.find(b => b.type === 'text')?.text || ''
+      const text = replyText(data)
       const m = text.match(/\{[\s\S]*\}/)
       if (!m) return fail('The AI did not return any details. Try a clearer photo.')
       const parsed = JSON.parse(m[0])

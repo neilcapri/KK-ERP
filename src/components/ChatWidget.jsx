@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { supabase } from '../lib/supabase'
+import { AI_MODEL } from '../lib/aiModel'
 
 export default function ChatWidget() {
   const [open, setOpen] = useState(false)
@@ -76,7 +77,7 @@ Answer questions concisely and helpfully. Use the data above to give specific, a
           'anthropic-dangerous-direct-browser-access': 'true'
         },
         body: JSON.stringify({
-          model: 'claude-sonnet-4-5',
+          model: AI_MODEL,
           max_tokens: 1000,
           system: context,
           messages: [...history, { role: 'user', content: userMsg }]

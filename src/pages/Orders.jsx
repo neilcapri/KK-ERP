@@ -102,7 +102,7 @@ const BULK_COLS = [
   { code: 'PVBBSL', name: 'Banana Bread Slices — NO FROSTING' },
 ]
 
-const BULK_CODES = new Set(BULK_COLS.map(c => c.code))
+export const BULK_CODES = new Set(BULK_COLS.map(c => c.code))
 
 const BULK_MAP = {
   PBB: 'PBBBu', PCC: 'PCCBu', KLR: 'KLRBu',
@@ -540,45 +540,26 @@ const TRAY_YIELD_MAP = TRAY_YIELD
 
 // ── Dispatch slip — packs only for pack items, units for bulk ──
 function printDispatchSlip(ordersInput) {
-  // Back to two slips per page, side by side — but with much taller rows
-  // (via generous td padding + the table stretching to fill the page) so
-  // there's room to hand-write more than one production date per product
-  // line, plus a longer blank for the invoice number.
-  const pages = []
-  for (let i = 0; i < ordersInput.length; i += 2) pages.push(ordersInput.slice(i, i + 2))
+  // One customer per page (2026-12-02). Two slips side by side meant photos
+  // of one slip caught its neighbour too, and the AI slip reader mixed lines
+  // between them or read half-visible slips as extra customers. One slip per
+  // A4 page also gives the handwriting (Inv # and production dates) much
+  // more room, so it survives the photo being shrunk before it's read.
+  const pages = ordersInput.map(o => [o])
 
-  // Row size scales from a 1x baseline (16px/8px padding, 14px font) up to
-  // a 1.3x cap — an order with enough line items to blow past the slip box
-  // at 1.3x gets scaled back down just enough to still fit on one page.
-  // 2026-09-25: lowered the cap from 1.75x and added a bigger safety margin
-  // (1.6x line-height instead of 1.3x) after slips started spilling to
-  // pages 3-4 — 1.75x left too little room once a longer product name (e.g.
-  // the new 2-pack products) wrapped to 2 lines in the Product column,
-  // which this estimate can't see coming since it only knows item COUNT,
-  // not rendered text width. Smaller cap + bigger margin per row = more
-  // slack to absorb a wrapped line without pushing past one page.
-  const BASE_PAD_V = 16, BASE_PAD_H = 8, BASE_FONT = 14
-  const MAX_SCALE = 1.3, MIN_SCALE = 0.5
-  const AVAILABLE_ROWS_PX = 700
-  const usedScales = new Map() // 'sc130' -> { padV, padH, font }
-
-  function computeScale(numItems) {
-    if (numItems <= 0) return MAX_SCALE
-    const perRowBorder = 1
-    const perRowScaledPart = BASE_PAD_V * 2 + BASE_FONT * 1.6 // padding top+bottom + line-height (+ wrap margin)
-    const raw = (AVAILABLE_ROWS_PX - numItems * perRowBorder) / (numItems * perRowScaledPart)
-    return Math.max(MIN_SCALE, Math.min(MAX_SCALE, raw))
-  }
+  // Row height comes from how many lines the order has: few lines = tall rows,
+  // many lines = shorter rows, so every slip fits on one page. At full page
+  // width product names stay on one line, so this estimate holds.
+  const AVAILABLE_ROWS_PX = 780
+  const MAX_ROW = 72, MIN_ROW = 30
+  const usedScales = new Map() // 'sc72' -> { padV, font }
 
   function scaleClassFor(numItems) {
-    const scale = computeScale(numItems)
-    const key = 'sc' + Math.round(scale * 100)
+    const row = Math.max(MIN_ROW, Math.min(MAX_ROW, Math.floor((AVAILABLE_ROWS_PX - numItems) / Math.max(1, numItems))))
+    const font = row >= 50 ? 20 : row >= 38 ? 17 : 15
+    const key = 'sc' + row
     if (!usedScales.has(key)) {
-      usedScales.set(key, {
-        padV: (BASE_PAD_V * scale).toFixed(1),
-        padH: (BASE_PAD_H * scale).toFixed(1),
-        font: (BASE_FONT * scale).toFixed(1),
-      })
+      usedScales.set(key, { padV: Math.max(2, (row - font * 1.3) / 2).toFixed(1), font })
     }
     return key
   }
@@ -609,13 +590,13 @@ function printDispatchSlip(ordersInput) {
       '<div class="order-header">' +
         '<strong>' + (order.customer_name || '') + '</strong>' +
         '<div class="order-meta">' + (order.dispatch_date || order.delivery_day || '&mdash;') + '</div>' +
-        '<div class="order-inv">Inv #: __________________________</div>' +
+        '<div class="order-inv">Inv #: <span class="inv-box"></span></div>' +
       '</div>' +
       '<div class="table-wrap"><table class="' + scaleClass + '">' +
         '<thead><tr>' +
           '<th>Product</th>' +
-          '<th style="width:70px;text-align:center">Packs / Units</th>' +
-          '<th style="width:120px;background:#fffde7">Prod. Date(s)</th>' +
+          '<th style="width:110px;text-align:center">Packs / Units</th>' +
+          '<th style="width:280px;background:#fffde7">Prod. Date(s)</th>' +
         '</tr></thead>' +
         '<tbody>' + itemRows + '</tbody>' +
       '</table></div>' +
@@ -625,7 +606,7 @@ function printDispatchSlip(ordersInput) {
   function renderPage(pageOrders, pageNum, total) {
     return '<div class="page">' +
       '<div class="page-header"><span class="logo">KONSCIOUS KITCHEN</span></div>' +
-      '<div class="slips-grid">' + pageOrders.map(renderOrder).join('') + '</div>' +
+      pageOrders.map(renderOrder).join('') +
     '</div>'
   }
 
@@ -636,40 +617,36 @@ function printDispatchSlip(ordersInput) {
 
   const scaleRules = Array.from(usedScales.entries()).map(function(entry) {
     const key = entry[0], v = entry[1]
-    return '.' + key + ' td { padding: ' + v.padV + 'px ' + v.padH + 'px; font-size: ' + v.font + 'px; }'
+    return '.' + key + ' td { padding: ' + v.padV + 'px 10px; font-size: ' + v.font + 'px; }'
   }).join('\n')
 
   const css = [
     '* { box-sizing: border-box; margin: 0; padding: 0; }',
     'body { font-family: Arial, sans-serif; background: #fff; color: #000; }',
-    '.page { width: 210mm; min-height: 297mm; padding: 8mm; display: flex; flex-direction: column; page-break-after: always; }',
+    // Page margins come from @page; .page has no fixed height, so a slip can
+    // never push an extra blank page out after it.
+    '@page { size: A4; margin: 8mm; }',
+    '.page { width: 100%; page-break-after: always; break-after: page; }',
+    '.page:last-child { page-break-after: auto; break-after: auto; }',
     '.page-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #000; padding-bottom: 4px; margin-bottom: 8px; flex-shrink: 0; }',
     '.logo { font-size: 13px; font-weight: 900; letter-spacing: 2px; }',
-    // Two slips side by side. 2026-09-25: removed the table-stretch chain
-    // (table height:100% + table-wrap flex:1) that filled the order-block's
-    // fixed min-height — that's the same "stretch against an ambiguous
-    // parent height" shape that caused the original page-3 bug, and it
-    // came back as a page-3/4 bug again once row sizes changed. The table
-    // now just takes its natural content height; order-block keeps a small
-    // min-height purely so a short order doesn't look like a tiny box, not
-    // to force anything to stretch into it. Less "fills the page" polish,
-    // but it can't blow past one page from a stretch feedback loop anymore.
-    '.slips-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: start; flex: 1; }',
-    '.order-block { border: 1.5px solid #000; display: flex; flex-direction: column; break-inside: avoid; page-break-inside: avoid; min-height: 150mm; }',
-    '.order-header { border-bottom: 1.5px solid #000; padding: 6px 9px; background: #f0f0f0; flex-shrink: 0; }',
-    '.order-header strong { font-size: 17px; font-weight: 900; display: block; line-height: 1.3; }',
-    '.order-meta { font-size: 12px; font-weight: 600; color: #333; margin-top: 2px; }',
-    '.order-inv { font-size: 14px; font-weight: 700; margin-top: 5px; }',
-    '.table-wrap { }',
+    // One slip per page, full width, nothing stretched to fill the page (a
+    // stretch-to-fill layout caused slips to spill onto extra pages before).
+    '.order-block { border: 2px solid #000; break-inside: avoid; page-break-inside: avoid; }',
+    '.order-header { border-bottom: 2px solid #000; padding: 10px 14px; background: #f0f0f0; }',
+    '.order-header strong { font-size: 26px; font-weight: 900; display: block; line-height: 1.25; }',
+    '.order-meta { font-size: 20px; font-weight: 700; margin-top: 4px; }',
+    '.order-inv { font-size: 22px; font-weight: 700; margin-top: 10px; display: flex; align-items: flex-end; gap: 10px; }',
+    '.inv-box { display: inline-block; width: 70mm; height: 13mm; border: 2px solid #000; background: #fff; }',
     'table { width: 100%; border-collapse: collapse; }',
-    'th { background: #e0e0e0; padding: 5px 8px; font-size: 10px; text-transform: uppercase; font-weight: 700; border-bottom: 1.5px solid #000; text-align: left; }',
+    'th { background: #e0e0e0; padding: 6px 10px; font-size: 12px; text-transform: uppercase; font-weight: 700; border-bottom: 1.5px solid #000; text-align: left; }',
     // Base td rule carries everything EXCEPT padding/font-size, which come
     // from the per-order scale class below (defaults to the 1.75x cap via
     // the scale-175 rule if, for some reason, a table has no scale class).
-    'td { border-bottom: 1px solid #ddd; vertical-align: middle; word-break: break-word; }',
+    'td { border-bottom: 1px solid #999; vertical-align: middle; word-break: break-word; }',
     'tr:last-child td { border-bottom: none; }',
     scaleRules,
-    '@media print { body { margin: 0; } .page { page-break-after: always; } }',
+    '@media print { body { margin: 0; } }',
   ].join('\n')
 
   const html = '<!DOCTYPE html><html><head><title>KK Dispatch Slips</title><style>' + css + '</style></head><body>' +

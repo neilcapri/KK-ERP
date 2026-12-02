@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
-import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, loadProductConfig } from '../lib/productConfig'
+import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
 
 // ── Finished Goods groupings ──────────────────────────────
 const FG_GROUPS = [
@@ -133,6 +133,11 @@ function maxDateISO() {
   return d.toLocaleDateString('en-CA')
 }
 
+// Codes whose stock comes out of `code` (e.g. VPCAN -> VPCAN2P, VPCANBu).
+function aliasCodesOf(code) {
+  return Object.keys(STOCK_ALIAS).filter(c => STOCK_ALIAS[c].base === code)
+}
+
 export default function Inventory() {
   const { isAdmin, isKitchen } = useAuth()
   const [tab, setTab] = useState('fg')
@@ -218,10 +223,22 @@ export default function Inventory() {
     const todayStr = maxDateISO()
     const [prod, disp, packed] = await Promise.all([
       supabase.from('productions').select('*').eq('product_code', code).gte('date', sinceStr).lte('date', todayStr).order('date', { ascending: false }),
-      supabase.from('dispatch_items').select('*, dispatches(date, customer_name, invoice_number)').eq('product_code', code),
+      // Include codes that are made from this product's stock (2-packs, bulk,
+      // slices — e.g. VPCAN2P and VPCANBu both come out of VPCAN), otherwise
+      // those dispatches move the stock but never show up in this history.
+      supabase.from('dispatch_items').select('*, dispatches(date, customer_name, invoice_number)').in('product_code', [code, ...aliasCodesOf(code)]),
       supabase.from('packing_runs').select('*').eq('product_code', code).gte('date', sinceStr).lte('date', todayStr).order('date', { ascending: false }),
     ])
-    const filteredDisp = (disp.data || []).filter(d => d.dispatches?.date >= sinceStr && d.dispatches?.date <= todayStr)
+    const filteredDisp = (disp.data || [])
+      .filter(d => d.dispatches?.date >= sinceStr && d.dispatches?.date <= todayStr)
+      .map(d => {
+        // Show aliased lines in THIS product's units (12 VPCAN2P two-packs =
+        // 24 VPCAN bars), the same conversion Dispatch uses to move the stock.
+        const alias = d.product_code !== code ? STOCK_ALIAS[d.product_code] : null
+        if (!alias) return d
+        const units = Math.round((parseFloat(d.units_dispatched) || 0) / alias.unitsPerBase * 100) / 100
+        return { ...d, units_dispatched: units, viaCode: d.product_code }
+      })
     // Sort by the actual dispatch date (not row insert time) so the list reads
     // latest-date-on-top like Productions does — a slip entered late (e.g. from
     // a backlog of packing slips) used to jump to the top out of date order.
@@ -731,7 +748,7 @@ export default function Inventory() {
                                   <div style={{ maxHeight: 260, overflowY: 'auto', paddingRight: 4 }}>
                                     {weekSummary.dispatchRows.map((d, i) => (
                                       <div key={i} style={{ fontSize: 11, padding: '3px 0', borderBottom: '1px solid var(--border)' }}>
-                                        <span style={{ color: 'var(--red)', fontWeight: 600 }}>−{d.units_dispatched}</span> units · {d.dispatches?.customer_name || '—'} · {d.dispatches?.date}
+                                        <span style={{ color: 'var(--red)', fontWeight: 600 }}>−{d.units_dispatched}</span> units{d.viaCode ? ` (${d.viaCode})` : ''} · {d.dispatches?.customer_name || '—'} · {d.dispatches?.date}
                                       </div>
                                     ))}
                                   </div>
@@ -786,7 +803,7 @@ export default function Inventory() {
                                   <div key={i} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)', fontSize: 12 }}>
                                     <div style={{ fontWeight: 600, color: 'var(--red)' }}>-{d.units_dispatched} units</div>
                                     <div style={{ fontSize: 11, color: 'var(--ink2)' }}>{d.dispatches?.customer_name}</div>
-                                    <div style={{ fontSize: 11, color: 'var(--ink3)' }}>{d.dispatches?.date} · {d.qty} {d.dispatch_type}</div>
+                                    <div style={{ fontSize: 11, color: 'var(--ink3)' }}>{d.dispatches?.date} · {d.qty} {d.viaCode ? `${d.viaCode} ` : ''}{d.dispatch_type}</div>
                                   </div>
                                 ))
                               }

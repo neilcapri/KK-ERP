@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
 import { AI_MODEL, replyJSON } from '../lib/aiModel'
+import { BULK_CODES } from './Orders'
 
 // Pack sizes (PACK_SIZE) and the "made from another product's stock" links
 // (STOCK_ALIAS) used to be hard-coded here and kept manually in sync with Orders.jsx.
@@ -65,49 +66,87 @@ async function restoreToFreezerAliased(code, unitsDispatched) {
   await supabase.from('products').update({ units: (prod.units || 0) + target.units, freezer_units: newFreezer }).eq('code', target.code)
 }
 
-const AI_PROMPT = `You are reading Konscious Kitchen packing slips. Each slip is a printed form with labeled rows.
+// The slips are printed by the Orders page (Print Packing Slips): one box per
+// customer with the customer name, the dispatch date (YYYY-MM-DD) and a blank
+// "Inv #" line at the top, then rows of
+//   Product name (CODE) | Packs / Units (printed number) | Prod. Date(s) (handwritten)
+// The product code in brackets is printed, so it is copied, not guessed. The
+// list of valid codes comes from the products table at read time, so new
+// products work without touching this file.
+function buildSlipPrompt(products) {
+  const codeList = (products || []).map(p => `${p.code} = ${p.name}`).join('\n')
+  return `You are reading Konscious Kitchen packing slips from a phone photo.
 
-The form has these labeled fields at the top:
-- "Date of Packing" — the dispatch date (e.g. May 11)
-- "Customer" — the store/customer name (e.g. BC Danforth, Natures Emporium Southcore)
-- "Invoice Number" — a 4-digit number (e.g. 4702). Look carefully at the handwritten value.
+LAYOUT OF EACH SLIP (printed by our system, then filled in by hand):
+- Top of the box: the customer name (printed, bold), the dispatch date (printed, format YYYY-MM-DD), and "Inv #:" followed by a HANDWRITTEN invoice number (usually 4 digits). Read the invoice number digit by digit.
+- Then a table with three columns: PRODUCT | PACKS / UNITS | PROD. DATE(S)
+  - PRODUCT: a printed product name followed by the printed product code in brackets, e.g. "Protein Choco Muffins (PCC)". Copy the code inside the brackets EXACTLY, including upper/lower case (e.g. HPCo, PVBRGBu, VPCAN2P). Never replace it with a different code.
+  - PACKS / UNITS: a printed number. This is qty. A circle drawn around it does not change it. If a different number is handwritten beside or over it, use the handwritten number and add a flag.
+  - PROD. DATE(S): handwritten production date like "22 NOV" or "16 oct". Return it as YYYY-MM-DD using the year of the slip's dispatch date (if that would put the production date after the dispatch date, use the year before).
 
-Below is a table with columns: Product Name | Cs/Units | Prod. Date
-- The Cs/Units column shows "X/Y" where X = cases and Y = units (e.g. "1/6" = 1 case, 6 units). Extract qty as the UNITS number (Y).
-- The Prod. Date column has the PRODUCTION DATE — capture it exactly as written.
+WHICH SLIPS TO READ:
+- A photo often shows several slips side by side, or a binder with other pages behind. Only extract a slip if its header (customer name and Inv #) AND its product rows are fully visible in the photo.
+- Ignore slips cut off at the edge of the photo, faint text showing through from pages underneath, and anything outside the slip boxes.
+- Each separate slip box is a separate slip.
 
-Product codes: VPB, VPCAN, PNF, PVBRG, PVBR, PBB, PCC, KLR, KSCD, VPBD, KHD, HPCo, KABIS, KAB, KWAL, PVHC, POS, PGCo, KCOC, KSCO, PVBB, GBL, KPL, CCL, BAGL, Focaccia, TRFCS, HRCS, VSCS, NALCOB, NBFB, PRMC, CMC, LMC, TMC, PVBBSL, PVBBSLF, KLRCup, VPB2P, PNF2P, VPCAN2P, PRMNTBG.
-Also: HPC/HPCO = HPCo, PCRT = skip.
-- "Pistachio 2 pack" / "Pistachio 2-Pack" = VPB2P (regular pack product, not bulk)
-- "No'tella Fudge 2 pack" / "Notella 2 pack" = PNF2P (regular pack product, not bulk)
-- "Pecan Pie 2 pack" / "Pecan 2 pack" = VPCAN2P (regular pack product, not bulk)
-- "Peppermint Brownie Ganache" / "Peppermint Ganache Pouch" = PRMNTBG (do NOT confuse with WSBIS, "Peppermint Brownies - 2 pack" — different product)
+READING THE ROWS:
+- Extract every row of a slip that is fully visible, top to bottom, in order. Tick marks and check marks next to rows mean "packed" — ignore them, they do not remove the row.
+- A row that is crossed out with a line through the product = skip it.
+- Several production dates in one row, e.g. "24 - 30 NOV" and "6 - 3 OCT": that means 24 from 30 Nov and 6 from 3 Oct. Return ONE ITEM PER DATE with its own qty. If those quantities don't add up to the printed qty, add a flag.
+- Several dates with no quantities, e.g. "13 NOV / 16 NOV": return one item with the first date and flag the row.
+- A digit that is scribbled out and rewritten: use the rewritten value. If you cannot tell which value is meant, use your best reading and add a flag naming the product.
+- No readable date in the Prod. Date cell (blank, or words like "done"): production_date = null and add a flag naming the product.
 
-Rules:
-- (BULK) written after code or qty = type "bulk"; no label = "pack"
-- Banana Bread Slice, no frosting (PVBBS, "PVBB Slice", "Banana Bread Slice") = code PVBBSL, type "slice"
-- Banana Bread Slice, frosted ("PVBB Slice Frosted", "Banana Bread Slice Frosted", PVBBSLF) = code PVBBSLF, type "slice"
-- If a banana bread slice line doesn't specify frosted vs. not, default to PVBBSL (no frosting) and add a flag noting the assumption
-- KLR = Keto Lemon Raspberry MUFFIN. KLRCup / "KLR Cupcake" / "Lemon Raspberry Cupcake" is a DIFFERENT product with its own stock — never use code KLR for a line that says "cupcake"
-- Crossed out items = skip entirely (do not include)
-- Arrow pointing down = same slip continues below
-- Multiple separate slips = extract each separately
-- If qty column shows a standalone number (no X/Y format) treat it as units directly
-- Do NOT confuse pack type — only mark "bulk" if explicitly written
+VALID PRODUCT CODES (code = name):
+${codeList}
+If a printed code is not in this list, still copy it exactly and add a flag.
 
-SPECIAL RULES FOR NATURES EMPORIUM (when customer name contains "Natures Emporium"):
-The following items are ALWAYS bulk (single units) for Natures Emporium — mark type as "bulk":
-- Pecan / Vegan Pecan Bars → VPCAN, bulk
-- Pistachio / Vegan Pistachio Bars → VPB, bulk
-- Brownie Ganache / PVBRG → PVBRG, bulk
-- Notella / No'tella Fudge → PNF, bulk
-- Almond Butter Cookie / KAB → KAB, bulk
-- Walnut Cookie / KWAL → KWAL, bulk
-The following are ALWAYS pack for Natures Emporium (in 6s):
-- Keto Cups (CKTC, CKTV, CKLR, CKAC, CKHH) → pack
+FLAGS are short plain sentences for a person checking the slip, e.g. "PGCo: two production dates, 24 + 6 = 30". Only flag real doubts.
 
-Return ONLY valid JSON:
-{"slips":[{"date":"May 11","customer":"BC Danforth","invoice":"4702","items":[{"code":"PBB","qty":6,"cases":1,"type":"pack","production_date":"May 08","note":""}],"flags":[]}]}`
+Return ONLY valid JSON, no other text:
+{"slips":[{"date":"2026-12-02","customer":"Foodland Thornbury","invoice":"5507","items":[{"code":"PBB","qty":6,"production_date":"2026-11-06","note":""}],"flags":[]}]}`
+}
+
+// Codes that are always sold as slices (count = slices, not packs).
+const SLICE_CODES = new Set(['PVBBSL', 'PVBBSLF'])
+
+// Turn whatever code the AI returned into the exact code in the products
+// table (case-insensitive), so "HPCO" or "pvbrgbu" still match.
+function canonicalCode(code, products) {
+  if (!code) return code
+  const c = String(code).trim().replace(/[()]/g, '')
+  const alias = { HPC: 'HPCo', HPCO: 'HPCo' }[c.toUpperCase()]
+  if (alias) return alias
+  const hit = (products || []).find(p => p.code.toLowerCase() === c.toLowerCase())
+  return hit ? hit.code : c
+}
+
+// Pack vs bulk vs slice is decided here from the code — the same rule the
+// Orders page used when it printed the slip — never by the AI's guess.
+function lineType(code) {
+  if (SLICE_CODES.has(code)) return 'slice'
+  if (code.endsWith('Bu') || BULK_CODES.has(code)) return 'bulk'
+  return 'pack'
+}
+
+// Clean up every slip the AI returned: exact codes, pack/bulk/slice from the
+// code, whole-number quantities, and flags for anything a person should check.
+function normalizeSlips(slips, products) {
+  const known = new Set((products || []).map(p => p.code))
+  return (slips || []).map(slip => {
+    const flags = [...(slip.flags || [])]
+    if (!slip.invoice) flags.push(`${slip.customer || 'Slip'}: invoice number not read — fill it in before saving`)
+    const items = (slip.items || []).map(item => {
+      const code = canonicalCode(item.code, products)
+      if (known.size && !known.has(code)) flags.push(`${code}: not a product code in the system — fix before saving`)
+      const qty = Math.round(Number(item.qty) || 0)
+      if (!qty) flags.push(`${code}: quantity not read`)
+      if (!item.production_date) flags.push(`${code}: no production date`)
+      return { ...item, code, qty, type: lineType(code) }
+    })
+    return { ...slip, invoice: slip.invoice ? String(slip.invoice).replace(/\D/g, '') : '', items, flags: [...new Set(flags)] }
+  })
+}
 
 // Latest dispatch date we accept: today + 14 days (local ISO). Dispatches are
 // sometimes entered ahead of delivery, but anything further out is a typo.
@@ -127,21 +166,36 @@ function fixSlipYear(iso) {
   return out > maxDispatchDate() ? `${y - 1}-${m}-${d}` : out
 }
 
-function parseSlipDate(dateStr) {
-  const todayStr = new Date().toLocaleDateString('en-CA')
-  if (!dateStr) return todayStr
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    const y = parseInt(dateStr.slice(0, 4))
+const MONTHS = { jan:1, feb:2, mar:3, apr:4, may:5, jun:6, jul:7, aug:8, sep:9, oct:10, nov:11, dec:12 }
+
+// Reads "2026-11-22", "22 NOV", "Nov 22", "22-Nov" etc. Returns YYYY-MM-DD or
+// null. Doesn't rely on new Date("22 NOV 2026"), which iPhone Safari can't parse.
+function readDate(dateStr) {
+  if (!dateStr) return null
+  const s = String(dateStr).trim()
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const y = parseInt(s.slice(0, 4))
     const curY = new Date().getFullYear()
-    if (dateStr <= maxDispatchDate() && (y === curY || y === curY - 1)) return dateStr
-    return fixSlipYear(dateStr)
+    if (s <= maxDispatchDate() && (y === curY || y === curY - 1)) return s
+    return fixSlipYear(s)
   }
-  try {
-    const year = new Date().getFullYear()
-    const d = new Date(`${dateStr} ${year}`)
-    if (!isNaN(d.getTime())) return fixSlipYear(d.toLocaleDateString('en-CA'))
-  } catch(e) {}
-  return todayStr
+  let m = s.match(/(\d{1,2})[\s\-\/.]*([A-Za-z]{3})/) // 22 NOV
+  let day, mon
+  if (m) { day = +m[1]; mon = MONTHS[m[2].toLowerCase()] }
+  else if ((m = s.match(/([A-Za-z]{3})[a-z]*[\s\-\/.]*(\d{1,2})/))) { mon = MONTHS[m[1].toLowerCase()]; day = +m[2] } // Nov 22
+  if (!mon || !day || day > 31) return null
+  const iso = `${new Date().getFullYear()}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+  return fixSlipYear(iso)
+}
+
+// Dispatch date: falls back to today if unreadable (the review table shows it).
+function parseSlipDate(dateStr) {
+  return readDate(dateStr) || new Date().toLocaleDateString('en-CA')
+}
+
+// Production date: null if unreadable — never silently today.
+function parseProdDate(dateStr) {
+  return readDate(dateStr)
 }
 
 // ── Auto-packing logic ──────────────────────────────────────
@@ -331,8 +385,8 @@ export default function Dispatch() {
     // round-trips here alone.
     const items = []
     slips.forEach(slip => (slip.items || []).forEach(item => {
-      if (!item.production_date) return
-      items.push({ code: item.code, dateStr: parseSlipDate(item.production_date) })
+      const dateStr = parseProdDate(item.production_date)
+      if (dateStr) items.push({ code: item.code, dateStr })
     }))
     if (!items.length) return verified
     const codes = [...new Set(items.map(i => i.code))]
@@ -342,6 +396,32 @@ export default function Dispatch() {
     const found = new Set((data || []).map(r => `${r.product_code}_${r.date}`))
     items.forEach(({ code, dateStr }) => { verified[`${code}_${dateStr}`] = found.has(`${code}_${dateStr}`) })
     return verified
+  }
+
+  // ── Compare each slip with the order it was printed from ──
+  // Slips are printed from Orders, so the order lists every product that
+  // should be on the slip. Lines the reader missed (or invented) get reported
+  // in the log before anyone saves. Nothing is changed automatically: what was
+  // actually packed can differ from the order.
+  async function checkAgainstOrders(slips) {
+    const dates = [...new Set(slips.map(s => parseSlipDate(s.date)))]
+    const { data } = await supabase.from('orders')
+      .select('customer_name,dispatch_date,order_items(product_code)')
+      .in('dispatch_date', dates)
+    const norm = t => String(t || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+    slips.forEach(slip => {
+      const date = parseSlipDate(slip.date)
+      const order = (data || []).find(o => o.dispatch_date === date && norm(o.customer_name) === norm(slip.customer))
+      const label = `${slip.customer} (Inv #${slip.invoice || '?'})`
+      if (!order) { addLog(`⚠ ${label}: no order found for ${date} — check the customer name and lines by hand`, 'warn'); return }
+      const ordered = new Set((order.order_items || []).map(i => i.product_code))
+      const read = new Set((slip.items || []).map(i => i.code))
+      const missing = [...ordered].filter(c => !read.has(c))
+      const extra = [...read].filter(c => !ordered.has(c))
+      if (missing.length) addLog(`⚠ ${label}: on the order but not read from the slip: ${missing.join(', ')} — add them or confirm they weren't sent`, 'warn')
+      if (extra.length) addLog(`⚠ ${label}: read from the slip but not on the order: ${extra.join(', ')}`, 'warn')
+      if (!missing.length && !extra.length) addLog(`✓ ${label}: all ${ordered.size} order lines found`, 'ok')
+    })
   }
 
   // ── Check each extracted slip against existing dispatches for duplicate invoice numbers ──
@@ -372,8 +452,10 @@ export default function Dispatch() {
     setProcessing(true); setLog([]); setExtracted([]); setVerifiedItems({}); setDuplicateFlags({})
     addLog(`Processing ${files.length} file(s)...`)
     const batches = []
-    for (let i = 0; i < files.length; i += 4) batches.push(files.slice(i, i + 4))
-    if (batches.length > 1) addLog(`Running ${batches.length} batches in parallel...`)
+    // One photo per request: with 4 photos in one request the reader mixed up
+    // lines between slips. Requests still run in parallel, so it's no slower.
+    for (let i = 0; i < files.length; i += 1) batches.push(files.slice(i, i + 1))
+    if (batches.length > 1) addLog(`Reading ${batches.length} photos in parallel...`)
     // Batches used to run one at a time (await inside the loop) — each batch
     // is its own independent Claude API call, so there's no reason the 2nd
     // batch has to wait for the 1st to finish before it even starts. Running
@@ -389,7 +471,7 @@ export default function Dispatch() {
             : { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } }
           )
         }
-        content.push({ type: 'text', text: 'Extract all packing slip data. Capture the Date column for each line item as production_date. Return JSON only.' })
+        content.push({ type: 'text', text: 'Extract every fully visible packing slip in this photo. Return JSON only.' })
         const res = await fetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
           headers: {
@@ -398,11 +480,11 @@ export default function Dispatch() {
             'anthropic-version': '2023-06-01',
             'anthropic-dangerous-direct-browser-access': 'true'
           },
-          body: JSON.stringify({ model: AI_MODEL, max_tokens: 8000, system: AI_PROMPT, messages: [{ role: 'user', content }] })
+          body: JSON.stringify({ model: AI_MODEL, max_tokens: 8000, system: buildSlipPrompt(products), messages: [{ role: 'user', content }] })
         })
         const data = await res.json()
         if (data.error) return { error: data.error.message }
-        return { slips: replyJSON(data).slips || [] }
+        return { slips: normalizeSlips(replyJSON(data).slips, products) }
       } catch (err) { return { error: err.message } }
     }))
     const allSlips = []
@@ -432,6 +514,9 @@ export default function Dispatch() {
       } else {
         addLog(`✓ No duplicate invoices found`, 'ok')
       }
+
+      addLog('Comparing with orders...', '')
+      await checkAgainstOrders(allSlips)
     }
     addLog('Done!', 'ok')
     setProcessing(false)
@@ -474,7 +559,7 @@ export default function Dispatch() {
       for (const item of slip.items || []) {
         const units = calcUnits(item.code, item.qty, item.type)
         const packs = item.type === 'pack' ? item.qty : null
-        const prodDateStr = item.production_date ? parseSlipDate(item.production_date) : null
+        const prodDateStr = parseProdDate(item.production_date)
         const key = `${item.code}_${prodDateStr}`
         const prodVerified = prodDateStr ? verifiedItems[key] : null
 
@@ -735,7 +820,7 @@ export default function Dispatch() {
                         {extracted.map((slip, si) => {
                           const isDupe = !!duplicateFlags[si]
                           return (slip.items || []).map((item, ii) => {
-                            const prodDateStr = item.production_date ? parseSlipDate(item.production_date) : null
+                            const prodDateStr = parseProdDate(item.production_date)
                             const key = `${item.code}_${prodDateStr}`
                             const verified = prodDateStr ? verifiedItems[key] : undefined
                             return (
@@ -752,7 +837,7 @@ export default function Dispatch() {
                                   ? <input defaultValue={slip.invoice} onChange={e => { const s = [...extracted]; s[si].invoice = e.target.value; setExtracted(s) }} style={{width:60,fontSize:11,padding:'2px 4px',border:'1px solid var(--border)',borderRadius:3}} />
                                   : (slip.invoice || '—')) : ''}</td>
                                 <td>{editingExtracted
-                                  ? <input defaultValue={item.code} onChange={e => { const s = [...extracted]; s[si].items[ii].code = e.target.value.toUpperCase(); setExtracted(s) }} style={{width:70,fontSize:11,padding:'2px 4px',border:'1px solid var(--border)',borderRadius:3,fontFamily:'var(--mono)'}} />
+                                  ? <input defaultValue={item.code} onChange={e => { const s = [...extracted]; const code = canonicalCode(e.target.value, products); s[si].items[ii].code = code; s[si].items[ii].type = lineType(code); setExtracted(s) }} style={{width:70,fontSize:11,padding:'2px 4px',border:'1px solid var(--border)',borderRadius:3,fontFamily:'var(--mono)'}} />
                                   : <span className="code-tag">{item.code}</span>}</td>
                                 <td>{editingExtracted
                                   ? <input type="number" defaultValue={item.qty} onChange={e => { const s = [...extracted]; s[si].items[ii].qty = parseInt(e.target.value)||0; setExtracted(s) }} style={{width:50,fontSize:11,padding:'2px 4px',border:'1px solid var(--border)',borderRadius:3}} />

@@ -592,7 +592,7 @@ function printDispatchSlip(ordersInput) {
         '<div class="order-meta">' + (order.dispatch_date || order.delivery_day || '&mdash;') + '</div>' +
         '<div class="order-inv">Inv #: <span class="inv-box"></span></div>' +
       '</div>' +
-      '<div class="table-wrap"><table class="' + scaleClass + '">' +
+      '<div class="table-wrap"><table style="--pv:' + usedScales.get(scaleClass).padV + 'px;--fs:' + usedScales.get(scaleClass).font + 'px">' +
         '<thead><tr>' +
           '<th>Product</th>' +
           '<th style="width:110px;text-align:center">Packs / Units</th>' +
@@ -617,7 +617,7 @@ function printDispatchSlip(ordersInput) {
 
   const scaleRules = Array.from(usedScales.entries()).map(function(entry) {
     const key = entry[0], v = entry[1]
-    return '.' + key + ' td { padding: ' + v.padV + 'px 10px; font-size: ' + v.font + 'px; }'
+    return '' // row size now lives on each table as --pv / --fs (see fitToPage)
   }).join('\n')
 
   const css = [
@@ -625,8 +625,13 @@ function printDispatchSlip(ordersInput) {
     'body { font-family: Arial, sans-serif; background: #fff; color: #000; }',
     // Page margins come from @page; .page has no fixed height, so a slip can
     // never push an extra blank page out after it.
-    '@page { size: A4; margin: 8mm; }',
-    '.page { width: 100%; page-break-after: always; break-after: page; }',
+    // Letter paper (what the office printer uses). The page is also given its
+    // printed width on screen, so text wraps on screen exactly as it will on
+    // paper — fitToPage measures the screen layout before printing.
+    '@page { size: letter; margin: 8mm; }',
+    'body { width: 199mm; }',
+    '.page { width: 199mm; page-break-after: always; break-after: page; }',
+    'td { padding: var(--pv) 10px; font-size: var(--fs); }',
     '.page:last-child { page-break-after: auto; break-after: auto; }',
     '.page-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #000; padding-bottom: 4px; margin-bottom: 8px; flex-shrink: 0; }',
     '.logo { font-size: 13px; font-weight: 900; letter-spacing: 2px; }',
@@ -651,7 +656,32 @@ function printDispatchSlip(ordersInput) {
 
   const html = '<!DOCTYPE html><html><head><title>KK Dispatch Slips</title><style>' + css + '</style></head><body>' +
     bodyHtml + '</body></html>'
-  const w = window.open('', '_blank'); w.document.write(html); w.document.close(); w.print()
+  const w = window.open('', '_blank'); w.document.write(html); w.document.close()
+  fitToPage(w.document)
+  w.print()
+}
+
+// Shrinks any slip that would run onto a second page: first the row padding,
+// then the font, until the whole slip fits one Letter page. The row-height
+// guess above can't see long product names wrapping onto two lines — this
+// measures the real thing, so it can't spill over whatever the names are.
+function fitToPage(doc) {
+  const PX_PER_MM = 96 / 25.4
+  const LIMIT = (279.4 - 16 - 6) * PX_PER_MM // Letter height - margins - safety
+  doc.querySelectorAll('.page').forEach(page => {
+    const table = page.querySelector('table')
+    if (!table) return
+    let pv = parseFloat(table.style.getPropertyValue('--pv')) || 10
+    let fs = parseFloat(table.style.getPropertyValue('--fs')) || 15
+    let guard = 0
+    while (page.offsetHeight > LIMIT && guard++ < 200) {
+      if (pv > 3) pv -= 1
+      else if (fs > 10) fs -= 0.5
+      else break
+      table.style.setProperty('--pv', pv + 'px')
+      table.style.setProperty('--fs', fs + 'px')
+    }
+  })
 }
 
 function escapeHtmlPL(str) {

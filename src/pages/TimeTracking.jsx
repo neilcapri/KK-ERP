@@ -23,7 +23,16 @@ function weekStart(date = new Date()) {
   d.setHours(0, 0, 0, 0);
   return d;
 }
-function getRange(selectedDate, rangeType) {
+function ymd(d) {
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+}
+function getRange(selectedDate, rangeType, custom) {
+  if (rangeType === "custom" && custom?.from && custom?.to) {
+    let a = new Date(custom.from + "T00:00:00"), b = new Date(custom.to + "T00:00:00");
+    if (a > b) [a, b] = [b, a];
+    b.setHours(23,59,59,999);
+    return { start: a, end: b };
+  }
   const start = weekStart(selectedDate);
   let end;
   if (rangeType === "2weeks") {
@@ -182,6 +191,8 @@ export default function TimeTracking({ user, employee }) {
   const [editForm, setEditForm] = useState({});
   const [selectedDate, setSelectedDate] = useState(new Date());
   const [rangeType, setRangeType] = useState("1week");
+  const [customFrom, setCustomFrom] = useState(() => ymd(weekStart()));
+  const [customTo, setCustomTo] = useState(() => ymd(new Date()));
   const [showCalendar, setShowCalendar] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -199,8 +210,11 @@ export default function TimeTracking({ user, employee }) {
     return () => window.removeEventListener("resize", handler);
   }, []);
 
-  const { start: rangeStart, end: rangeEnd } = getRange(selectedDate, isAdmin ? rangeType : "1week");
-  const isCurrentWeek = weekStart(new Date()).getTime() === weekStart(selectedDate).getTime();
+  const { start: rangeStart, end: rangeEnd } = getRange(selectedDate, isAdmin ? rangeType : "1week", { from: customFrom, to: customTo });
+  const isCustom = isAdmin && rangeType === "custom";
+  const isCurrentWeek = isCustom
+    ? (rangeStart <= new Date() && new Date() <= rangeEnd)
+    : weekStart(new Date()).getTime() === weekStart(selectedDate).getTime();
 
   useEffect(() => {
     function handleClick(e) { if (calendarRef.current && !calendarRef.current.contains(e.target)) setShowCalendar(false); }
@@ -340,7 +354,7 @@ export default function TimeTracking({ user, employee }) {
     alert: (type) => ({ padding:"10px 14px", borderRadius:"8px", marginBottom:"12px", fontSize:"13px", background:type==="error"?"#f8d7da":"#d4edda", color:type==="error"?"#721c24":"#155724" }),
   };
 
-  const rangeLabel = rangeType==="2weeks"?"2 Weeks":rangeType==="month"?"Month":"Week";
+  const rangeLabel = rangeType==="2weeks"?"2 Weeks":rangeType==="month"?"Month":rangeType==="custom"?`${fmtDate(rangeStart)} – ${fmtDate(rangeEnd)}`:"Week";
 
   return (
     <div style={s.wrap}>
@@ -356,14 +370,23 @@ export default function TimeTracking({ user, employee }) {
           <div style={{ display:"flex", flexDirection:"column", alignItems:"flex-end", gap:"8px" }}>
             {isAdmin && (
               <div style={{ display:"flex", gap:"4px" }}>
-                {["1week","2weeks","month"].map(r => (
+                {["1week","2weeks","month","custom"].map(r => (
                   <button key={r} onClick={() => setRangeType(r)} style={{
                     padding:"4px 12px", borderRadius:"6px", border:"none", cursor:"pointer", fontSize:"11px", fontWeight:"600",
                     background:rangeType===r?"#fff":"rgba(255,255,255,0.2)", color:rangeType===r?"#1a3c1a":"#fff",
-                  }}>{r==="1week"?"1 Week":r==="2weeks"?"2 Weeks":"Month"}</button>
+                  }}>{r==="1week"?"1 Week":r==="2weeks"?"2 Weeks":r==="month"?"Month":"Custom"}</button>
                 ))}
               </div>
             )}
+            {isCustom ? (
+              <div style={{ display:"flex", alignItems:"center", gap:"6px", flexWrap:"wrap" }}>
+                <input type="date" value={customFrom} max={ymd(new Date())} onChange={e => e.target.value && setCustomFrom(e.target.value)}
+                  style={{ padding:"5px 8px", borderRadius:"8px", border:"1px solid rgba(255,255,255,0.3)", fontSize:"12px" }} />
+                <span style={{ color:"#fff", fontSize:"12px" }}>to</span>
+                <input type="date" value={customTo} max={ymd(new Date())} onChange={e => e.target.value && setCustomTo(e.target.value)}
+                  style={{ padding:"5px 8px", borderRadius:"8px", border:"1px solid rgba(255,255,255,0.3)", fontSize:"12px" }} />
+              </div>
+            ) : (
             <div style={{ display:"flex", alignItems:"center", gap:"8px", position:"relative" }} ref={calendarRef}>
               <button style={s.navBtn} onClick={() => { const d=new Date(selectedDate); d.setDate(d.getDate()-(rangeType==="month"?28:rangeType==="2weeks"?14:7)); setSelectedDate(d); }}>‹ Prev</button>
               <button onClick={() => setShowCalendar(v => !v)} style={{ background:"rgba(255,255,255,0.15)", border:"1px solid rgba(255,255,255,0.3)", borderRadius:"8px", padding:"6px 12px", cursor:"pointer", color:"#fff", fontSize:"12px", minWidth: isMobile ? "140px" : "200px", textAlign:"center" }}>
@@ -373,6 +396,7 @@ export default function TimeTracking({ user, employee }) {
                 onClick={() => { const d=new Date(selectedDate); d.setDate(d.getDate()+(rangeType==="month"?28:rangeType==="2weeks"?14:7)); setSelectedDate(d); }}>Next ›</button>
               {showCalendar && <WeekCalendar selectedDate={selectedDate} onSelectWeek={setSelectedDate} onClose={() => setShowCalendar(false)} />}
             </div>
+            )}
           </div>
         </div>
       </div>

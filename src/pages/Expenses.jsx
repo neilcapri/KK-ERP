@@ -22,7 +22,12 @@ const MONTHLY_SUGGESTIONS = [
   { name: 'Phone / Internet', category: 'Rent / Utilities' },
 ]
 
-const SOURCE_ICONS = { manual: '✏️', receipt_photo: '📷', sourcing: '🧺', monthly: '📅' }
+// Direct-to-consumer sales (amounts entered after fees). Stored in financial_transactions
+// as type 'revenue' with one of these as the category, and added to Sales everywhere.
+const SALES_CHANNELS = ['Website', 'Apps', 'Walk-in']
+const isDirectSale = (t) => t.type === 'revenue' && SALES_CHANNELS.includes(t.category)
+
+const SOURCE_ICONS = { manual: '✏️', receipt_photo: '📷', sourcing: '🧺', monthly: '📅', direct_sale: '🛍️' }
 
 // Local dates (not UTC) so an evening entry never lands on "tomorrow".
 const localISO = (d) => d.toLocaleDateString('en-CA')
@@ -71,6 +76,7 @@ const fieldLabel = {
 const TABS = [
   { id: 'receipt', label: '📷 Upload Receipts' },
   { id: 'add', label: '✏️ Type One In' },
+  { id: 'sales', label: '🛍️ Direct Sales' },
   { id: 'payroll', label: '👥 Payroll' },
   { id: 'monthly', label: '📅 Monthly' },
   { id: 'breakdown', label: '📆 Week / Month' },
@@ -165,6 +171,8 @@ export default function Expenses() {
 
   const emptyForm = { date: today(), category: '', description: '', amount: '', vendor: '', notes: '' }
   const [form, setForm] = useState(emptyForm)
+  const emptySales = { date: today(), Website: '', Apps: '', 'Walk-in': '', notes: '' }
+  const [salesForm, setSalesForm] = useState(emptySales)
   const emptyMonthly = { name: '', category: '', amount: '' }
   const [monthlyForm, setMonthlyForm] = useState(emptyMonthly)
 
@@ -229,6 +237,26 @@ export default function Expenses() {
     if (!window.confirm('Delete this entry?')) return
     await supabase.from('financial_transactions').delete().eq('id', tx.id)
     setTransactions(prev => prev.filter(t => t.id !== tx.id))
+  }
+
+  // One row per channel that has an amount. Amounts are net (after app / payment fees).
+  async function saveDirectSales() {
+    const rows = SALES_CHANNELS
+      .filter(ch => num(salesForm[ch]) !== 0)
+      .map(ch => ({
+        date: salesForm.date, type: 'revenue', category: ch, amount: num(salesForm[ch]),
+        description: `${ch} sales (net)`, vendor: '', notes: salesForm.notes || '', source: 'direct_sale',
+      }))
+    if (!salesForm.date) return alert('Pick a date.')
+    if (rows.length === 0) return alert('Enter at least one amount.')
+    const dupes = rows.filter(r => transactions.some(t => isDirectSale(t) && t.date === r.date && t.category === r.category))
+    if (dupes.length && !window.confirm(`${dupes.map(d => d.category).join(', ')} already has an entry on ${salesForm.date}. Add anyway?`)) return
+    setSaving(true)
+    const { error } = await supabase.from('financial_transactions').insert(rows)
+    setSaving(false)
+    if (error) return alert('Save failed: ' + error.message)
+    setSalesForm({ ...emptySales, date: salesForm.date })
+    await loadAll()
   }
 
   const handleSubmit = async () => {
@@ -309,7 +337,16 @@ export default function Expenses() {
   const ordersSales = useMemo(() => orders
     .filter(o => o.dispatch_date && o.dispatch_date >= rangeStart && o.dispatch_date <= today())
     .reduce((s, o) => s + num(o.total_value), 0), [orders, rangeStart])
-  const sales = ordersSales
+  const directSalesTx = useMemo(() => transactions
+    .filter(t => isDirectSale(t) && t.date >= rangeStart && t.date <= today())
+    .sort((a, b) => String(b.date).localeCompare(String(a.date))), [transactions, rangeStart])
+  const directByChannel = useMemo(() => {
+    const m = Object.fromEntries(SALES_CHANNELS.map(c => [c, 0]))
+    directSalesTx.forEach(t => { m[t.category] += num(t.amount) })
+    return m
+  }, [directSalesTx])
+  const directSales = SALES_CHANNELS.reduce((s, c) => s + directByChannel[c], 0)
+  const sales = ordersSales + directSales
   const pl = useMemo(() => computePL(inRange, sales, totalPayroll), [inRange, sales, totalPayroll])
   const monthlyPerMonth = monthly.filter(m => m.active !== false).reduce((s, m) => s + num(m.amount), 0)
   const netResult = sales - totalExpenses - totalPayroll
@@ -323,6 +360,7 @@ export default function Expenses() {
     if (includeSourcing) bd.src.forEach(s => { if (num(s.cost) > 0) exp.push({ date: String(s.date).slice(0, 10), category: 'Raw Materials', amount: num(s.cost) }) })
     const pay = bd.time.map(t => ({ date: localISO(new Date(t.clock_in)), amount: num(t.hours_worked) * (rate[t.employee_id] || 0) }))
     const salesList = bd.ord.filter(o => o.dispatch_date).map(o => ({ date: String(o.dispatch_date).slice(0, 10), amount: num(o.total_value) }))
+    bd.tx.filter(isDirectSale).forEach(t => salesList.push({ date: String(t.date).slice(0, 10), amount: num(t.amount) }))
     return { exp, pay, sales: salesList }
   }, [bd, employees, includeSourcing])
 
@@ -566,10 +604,12 @@ Reply with ONLY one JSON object, no markdown, no commentary:
     }
     add('P&L', [
       [`Konscious Kitchen — Profit & Loss (${rangeStart} to ${today()})`],
-      ['Sales source: Orders dispatched'],
+      ['Sales source: Orders dispatched + direct sales (Website, Apps, Walk-in — net of fees)'],
       [],
       ['Line', 'Amount (CAD)', '% of sales'],
       ['Sales', pl.sales, 100],
+      ['   Wholesale orders', ordersSales, pct(ordersSales, pl.sales)],
+      ...SALES_CHANNELS.map(c => ['   ' + c, directByChannel[c], pct(directByChannel[c], pl.sales)]),
       ['Raw materials', -pl.rawMaterials, pct(pl.rawMaterials, pl.sales)],
       ['Packaging', -pl.packaging, pct(pl.packaging, pl.sales)],
       ['Labour (payroll + contractors)', -pl.labour, pct(pl.labour, pl.sales)],
@@ -645,7 +685,7 @@ Reply with ONLY one JSON object, no markdown, no commentary:
         <div className="stat green">
           <div className="stat-label">Sales</div>
           <div className="stat-value">{fmtCAD(sales)}</div>
-          <div className="stat-sub">Orders dispatched</div>
+          <div className="stat-sub">Orders {fmtCAD(ordersSales)} · Direct {fmtCAD(directSales)}</div>
         </div>
         <div className="stat" style={{ borderTop: '3px solid ' + (netResult >= 0 ? 'var(--kk-green)' : 'var(--red)') }}>
           <div className="stat-label">Net Result</div>
@@ -841,6 +881,80 @@ Reply with ONLY one JSON object, no markdown, no commentary:
                 </div>
               ))
             })()}
+          </div>
+        </div>
+      )}
+
+      {/* ── DIRECT SALES ── */}
+      {activeTab === 'sales' && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 1fr) 1.6fr', gap: 20 }}>
+          <div className="card">
+            <div className="card-title">Add Direct Sales</div>
+            <div style={{ fontSize: 11, color: 'var(--ink3)', marginBottom: 12 }}>
+              Enter what actually landed, after app commissions and payment fees. For a weekly or monthly total, use the last day of that period as the date.
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div>
+                <label style={fieldLabel}>Date</label>
+                <input type="date" value={salesForm.date} max={today()} onChange={e => setSalesForm(p => ({ ...p, date: e.target.value }))} style={inputStyle} />
+              </div>
+              {SALES_CHANNELS.map(ch => (
+                <div key={ch}>
+                  <label style={fieldLabel}>{ch} — net (CAD)</label>
+                  <input type="number" step="0.01" placeholder="0.00" value={salesForm[ch]} onChange={e => setSalesForm(p => ({ ...p, [ch]: e.target.value }))} style={inputStyle} />
+                </div>
+              ))}
+              <div>
+                <label style={fieldLabel}>Notes (optional)</label>
+                <input type="text" placeholder="e.g. Week of Nov 24 · UberEats + DoorDash" value={salesForm.notes} onChange={e => setSalesForm(p => ({ ...p, notes: e.target.value }))} style={inputStyle} />
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--ink2)', display: 'flex', justifyContent: 'space-between' }}>
+                <span>Total</span>
+                <span style={{ fontFamily: 'var(--display)', color: 'var(--kk-green)' }}>{fmtCAD(SALES_CHANNELS.reduce((s, c) => s + num(salesForm[c]), 0))}</span>
+              </div>
+              <button onClick={saveDirectSales} disabled={saving} style={primaryBtn(saving)}>{saving ? 'SAVING…' : '+ SAVE SALES'}</button>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gap: 20, alignContent: 'start' }}>
+            <div className="grid4">
+              {SALES_CHANNELS.map(ch => (
+                <div key={ch} className="stat green">
+                  <div className="stat-label">{ch}</div>
+                  <div className="stat-value">{fmtCAD(directByChannel[ch])}</div>
+                  <div className="stat-sub">{fmtPct(pct(directByChannel[ch], sales))} of all sales</div>
+                </div>
+              ))}
+              <div className="stat">
+                <div className="stat-label">Direct total</div>
+                <div className="stat-value" style={{ color: 'var(--kk-brown)' }}>{fmtCAD(directSales)}</div>
+                <div className="stat-sub">Last {dateRange} days · wholesale {fmtCAD(ordersSales)}</div>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-title">Entries <span style={{ color: 'var(--ink3)', fontWeight: 400 }}>— last {dateRange} days</span></div>
+              {txLoading ? <div style={{ color: 'var(--ink3)', fontSize: 12 }}>Loading…</div> : directSalesTx.length === 0 ? (
+                <div style={{ color: 'var(--ink3)', fontSize: 12 }}>No direct sales entered in this range yet.</div>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Date</th><th>Channel</th><th>Notes</th><th style={{ textAlign: 'right' }}>Net amount</th><th></th></tr></thead>
+                    <tbody>
+                      {directSalesTx.map((t, i) => (
+                        <tr key={t.id} style={{ background: i % 2 === 0 ? '#fff' : 'var(--bg)' }}>
+                          <td style={{ color: 'var(--ink3)', fontSize: 11, whiteSpace: 'nowrap' }}>{t.date}</td>
+                          <td style={{ fontWeight: 500 }}>{t.category}</td>
+                          <td style={{ color: 'var(--ink3)', fontSize: 11 }}>{t.notes}</td>
+                          <td style={{ fontFamily: 'var(--display)', fontWeight: 700, color: 'var(--kk-green)', textAlign: 'right' }}>{fmtCAD(t.amount)}</td>
+                          <td><button onClick={() => deleteTransaction(t)} style={{ background: 'none', border: 'none', color: '#ccc', cursor: 'pointer' }}>🗑</button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1050,7 +1164,11 @@ Reply with ONLY one JSON object, no markdown, no commentary:
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
                 <div className="card-title" style={{ margin: 0 }}>Profit &amp; Loss <span style={{ color: 'var(--ink3)', fontWeight: 400 }}>— last {dateRange} days</span></div>
               </div>
-              <Line label="Sales" value={fmtCAD(pl.sales)} bold sub="orders dispatched up to today" />
+              <Line label="Sales" value={fmtCAD(pl.sales)} bold sub="orders dispatched + direct sales" />
+              <Line label="↳ Wholesale orders" value={fmtCAD(ordersSales)} sub={fmtPct(pct(ordersSales, pl.sales)) + ' of sales'} />
+              {SALES_CHANNELS.map(c => (
+                <Line key={c} label={'↳ ' + c} value={fmtCAD(directByChannel[c])} sub={fmtPct(pct(directByChannel[c], pl.sales)) + ' of sales'} />
+              ))}
               <Line label="Raw materials" value={'−' + fmtCAD(pl.rawMaterials)} sub={fmtPct(pct(pl.rawMaterials, pl.sales)) + ' of sales'} />
               <Line label="Packaging" value={'−' + fmtCAD(pl.packaging)} sub={fmtPct(pct(pl.packaging, pl.sales)) + ' of sales'} />
               <Line label="Labour (payroll + contractors)" value={'−' + fmtCAD(pl.labour)} sub={fmtPct(pct(pl.labour, pl.sales)) + ' of sales'} />

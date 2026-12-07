@@ -1238,6 +1238,12 @@ export default function Orders() {
   const fileInputRef = useRef(null)
   const [form, setForm] = useState({ customer_id: '', customer_name: '', order_source: 'Email', po_number: '', delivery_day: '', dispatch_date: '', notes: '', attachment: null, attachment_preview: null, order_input_mode: '' })
   const [orderItems, setOrderItems] = useState([])
+  // Prices agreed with a customer (customer_prices table), by product code.
+  // Products not listed use the normal price_per_pack. E.g. Purity Life
+  // (formerly ONFC) pays its own distributor prices.
+  const [custPrices, setCustPrices] = useState({})
+  const custPricesRef = useRef({})
+  const [editPrices, setEditPrices] = useState({})
   const [unmatchedItems, setUnmatchedItems] = useState([])
 
   useEffect(() => { loadData() }, [])
@@ -1253,14 +1259,47 @@ export default function Orders() {
     setOrders(o.data || []); setCustomers(c.data || []); setProducts(p.data || []); setLoading(false)
   }
 
+  // Customer's own price if they have one, otherwise the product's list price.
+  function priceFor(p, prices = custPricesRef.current) {
+    if (!p) return 0
+    const own = prices[p.code]
+    return own != null ? parseFloat(own) : (p.price_per_pack || 0)
+  }
+
+  async function fetchCustomerPrices(customerId) {
+    if (!customerId) return {}
+    const { data, error } = await supabase.from('customer_prices').select('product_code,price_per_pack').eq('customer_id', customerId)
+    if (error) { console.warn('customer_prices:', error.message); return {} }
+    const map = {}
+    ;(data || []).forEach(r => { map[r.product_code] = r.price_per_pack })
+    return map
+  }
+
+  async function loadCustomerPrices(customerId) {
+    const map = await fetchCustomerPrices(customerId)
+    custPricesRef.current = map
+    setCustPrices(map)
+    // Re-price lines already on the form (e.g. PO read before the customer
+    // was picked). Cake lines keep their size-based price.
+    setOrderItems(prev => prev.map(i => {
+      if (!i.product_code || i.cake_size) return i
+      const p = products.find(x => x.code === i.product_code)
+      return p ? { ...i, price_per_pack: priceFor(p, map) } : i
+    }))
+    return map
+  }
+
+  function clearCustomerPrices() { custPricesRef.current = {}; setCustPrices({}) }
+
   async function handleAddNewCustomer(name) {
     const { data } = await supabase.from('customers').insert({ name, type: 'retail' }).select().single()
-    if (data) { setCustomers(prev => [...prev, data].sort((a,b) => a.name.localeCompare(b.name))); setForm(f => ({ ...f, customer_id: data.id, customer_name: data.name })) }
+    if (data) { setCustomers(prev => [...prev, data].sort((a,b) => a.name.localeCompare(b.name))); setForm(f => ({ ...f, customer_id: data.id, customer_name: data.name })); clearCustomerPrices() }
   }
 
   async function handleCustomerChange(id) {
     const c = customers.find(c => c.id === id); if (!c) return
     setForm(f => ({ ...f, customer_id: id, customer_name: c.name, delivery_day: c.preferred_delivery_day || f.delivery_day }))
+    await loadCustomerPrices(id)
   }
 
   function processAIItems(items) {
@@ -1312,7 +1351,7 @@ export default function Orders() {
         quantity,
         packs_per_case: ppc,
         units_per_pack: upp,
-        price_per_pack: p?.price_per_pack || 0,
+        price_per_pack: priceFor(p),
         notes: ''
       }
     })
@@ -1345,7 +1384,7 @@ export default function Orders() {
     const upp = UNITS_PER_PACK_MAP[code] || parseInt(p?.units_per_pack) || 1
     const qty = unmatchedItems[idx].quantity || 1
     const packs = Math.round(qty / Math.max(1, upp))
-    setOrderItems(prev => [...prev, { product_code: code, product_name: p.name, input_mode: 'packs', item_type: 'pack', packs, cases: null, quantity: packs * upp, packs_per_case: ppc, units_per_pack: upp, price_per_pack: p.price_per_pack || 0, notes: '' }])
+    setOrderItems(prev => [...prev, { product_code: code, product_name: p.name, input_mode: 'packs', item_type: 'pack', packs, cases: null, quantity: packs * upp, packs_per_case: ppc, units_per_pack: upp, price_per_pack: priceFor(p), notes: '' }])
     setUnmatchedItems(prev => prev.filter((_, i) => i !== idx))
   }
 
@@ -1367,7 +1406,10 @@ export default function Orders() {
   function addEditItem() {
     setEditItems(prev => [...prev, { product_code: '', product_name: '', input_mode: 'packs', item_type: 'pack', packs: 1, cases: null, quantity: 1, packs_per_case: 6, units_per_pack: 1, price_per_pack: 0, notes: '', isNew: true }])
   }
-  function startEditOrder(order) { setEditingOrder({ ...order }); setEditItems((order.order_items || []).map(i => ({ ...i }))); setViewOrder(null) }
+  function startEditOrder(order) {
+    setEditingOrder({ ...order }); setEditItems((order.order_items || []).map(i => ({ ...i }))); setViewOrder(null)
+    setEditPrices({}); fetchCustomerPrices(order.customer_id).then(setEditPrices)
+  }
 
   async function saveEditOrder() {
     if (editItems.length === 0) { alert('Please add at least one product'); return }
@@ -1510,6 +1552,7 @@ export default function Orders() {
 
   function resetForm() {
     setForm({ customer_id:'', customer_name:'', order_source:'Email', po_number:'', delivery_day:'', dispatch_date:'', notes:'', attachment:null, attachment_preview:null, order_input_mode:'' })
+    clearCustomerPrices()
     setOrderItems([]); setUnmatchedItems([]); setPasteText(''); setInputMode('upload')
   }
 
@@ -1760,7 +1803,8 @@ export default function Orders() {
           <div className="modal" style={{ maxWidth: 640 }}>
             <button className="modal-close" onClick={() => { setShowModal(false); resetForm() }}>&times;</button>
             <div className="modal-title">NEW ORDER</div>
-            <div className="field"><label>Customer</label><CustomerSelect customers={customers} value={form.customer_name} onChange={handleCustomerChange} onAddNew={handleAddNewCustomer} /></div>
+            <div className="field"><label>Customer</label><CustomerSelect customers={customers} value={form.customer_name} onChange={handleCustomerChange} onAddNew={handleAddNewCustomer} />
+              {isAdmin && Object.keys(custPrices).length > 0 && <div style={{ fontSize:11, color:'var(--ink3)', marginTop:4 }}>Customer pricing applied ({Object.keys(custPrices).length} products)</div>}</div>
             <div className="field-row">
               <div className="field" style={{ margin:0 }}><label>Order Source</label><select style={sel} value={form.order_source} onChange={e => setForm(f=>({...f,order_source:e.target.value}))}><option>Email</option><option>PO</option><option>Direct</option><option>KK Website</option></select></div>
               <div className="field" style={{ margin:0 }}><label>PO Number (optional)</label><input style={sel} value={form.po_number} onChange={e => setForm(f=>({...f,po_number:e.target.value}))} placeholder="e.g. PO-12345" /></div>
@@ -1837,7 +1881,7 @@ export default function Orders() {
                                 updateItem(idx, 'input_mode', isBulkT ? 'units' : 'packs')
                                 updateItem(idx, 'product_code', newCode)
                                 updateItem(idx, 'product_name', p?.name || item.product_name)
-                                updateItem(idx, 'price_per_pack', p?.price_per_pack || 0)
+                                updateItem(idx, 'price_per_pack', priceFor(p))
                               }} style={{ flex:1, padding:'3px 8px', border:'none', cursor:'pointer', fontSize:10, fontFamily:'var(--display)', textTransform:'uppercase', background: (item.item_type || 'pack') === t ? '#E79B81' : 'var(--surface)', color: (item.item_type || 'pack') === t ? '#fff' : 'var(--ink3)' }}>{t}</button>
                             ))}
                           </div>
@@ -1848,7 +1892,7 @@ export default function Orders() {
                           const newUpp = UNITS_PER_PACK_MAP[e.target.value] || parseInt(p?.units_per_pack) || 1
                           updateItem(idx, 'product_code', p?.code || '')
                           updateItem(idx, 'product_name', p?.name || '')
-                          updateItem(idx, 'price_per_pack', p?.price_per_pack || 0)
+                          updateItem(idx, 'price_per_pack', priceFor(p))
                           updateItem(idx, 'packs_per_case', newPpc)
                           updateItem(idx, 'units_per_pack', newUpp)
                           if (item.packs) updateItem(idx, 'quantity', item.packs * newUpp)
@@ -2034,7 +2078,7 @@ export default function Orders() {
                       const p = products.find(p => p.code === e.target.value)
                       updateEditItem(idx, 'product_code', p?.code || '')
                       updateEditItem(idx, 'product_name', p?.name || '')
-                      updateEditItem(idx, 'price_per_pack', p?.price_per_pack || 0)
+                      updateEditItem(idx, 'price_per_pack', priceFor(p, editPrices))
                       updateEditItem(idx, 'packs_per_case', PACKS_PER_CASE_MAP[p?.code] || parseInt(p?.packs_per_case) || 6)
                       updateEditItem(idx, 'units_per_pack', UNITS_PER_PACK_MAP[p?.code] || parseInt(p?.units_per_pack) || 1)
                     }}>

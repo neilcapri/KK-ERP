@@ -155,7 +155,7 @@ export default function Inventory() {
   const [selectedProduct, setSelectedProduct] = useState(null)
   const [selectedRM, setSelectedRM] = useState(null)
   const [selectedWIP, setSelectedWIP] = useState(null)
-  const [wipHistory, setWIPHistory] = useState({ productions: [], usedIn: [] })
+  const [wipHistory, setWIPHistory] = useState({ productions: [], usedIn: [], consumed: [] })
   const [dateRange, setDateRange] = useState(90)
   const [productHistory, setProductHistory] = useState({ productions: [], dispatches: [], packed: [] })
   const [rmHistory, setRMHistory] = useState({ sourcing: [], used: [], adjustments: [] })
@@ -286,17 +286,29 @@ export default function Inventory() {
     const sinceStr = since.toISOString().split('T')[0]
     const [prod, bom] = await Promise.all([
       supabase.from('productions').select('*').eq('product_code', code).gte('date', sinceStr).order('date', { ascending: false }),
-      supabase.from('bom').select('product_code,qty_per_unit,unit').eq('wip_code', code),
+      // WIP can sit on a BOM row via wip_code (slabs) or rm_name (frosting/jam) — match both
+      supabase.from('bom').select('product_code,qty_per_unit,unit').or('wip_code.eq.' + code + ',rm_name.eq.' + code),
     ])
     let usedIn = []
+    let consumed = []
     if (bom.data?.length) {
       const codes = [...new Set(bom.data.map(b => b.product_code))]
       const { data: prods } = await supabase.from('products').select('code,name').in('code', codes)
       const qtyByCode = {}
       bom.data.forEach(b => { qtyByCode[b.product_code] = b }) // 1 wip-consuming row assumed per FG for display purposes
       usedIn = (prods || []).map(p => ({ code: p.code, name: p.name, qty: qtyByCode[p.code]?.qty_per_unit, unit: qtyByCode[p.code]?.unit }))
+      // Consumption: every production of a parent product in the period deducted
+      // (good + rejected) × qty_per_unit of this WIP — mirrors saveProduction.
+      const { data: parentRuns } = await supabase.from('productions')
+        .select('date,product_code,output_units,rejected_units')
+        .in('product_code', codes).gte('date', sinceStr).order('date', { ascending: false })
+      consumed = (parentRuns || []).map(r => {
+        const made = (parseFloat(r.output_units) || 0) + (parseFloat(r.rejected_units) || 0)
+        const per = parseFloat(qtyByCode[r.product_code]?.qty_per_unit) || 0
+        return { date: r.date, code: r.product_code, made, qty: made * per }
+      }).filter(c => c.qty > 0)
     }
-    setWIPHistory({ productions: prod.data || [], usedIn })
+    setWIPHistory({ productions: prod.data || [], usedIn, consumed })
     setHistoryLoading(false)
   }
 
@@ -909,6 +921,20 @@ export default function Inventory() {
                                     {u.qty != null && <div style={{ fontSize: 11, color: 'var(--ink3)' }}>uses {u.qty} {u.unit} per unit</div>}
                                   </div>
                                 ))
+                              }
+                              <div style={{ fontSize: 10, letterSpacing: 2, color: 'var(--ink3)', textTransform: 'uppercase', margin: '14px 0 8px', fontFamily: 'var(--mono)' }}>➖ Consumed</div>
+                              {(wipHistory.consumed || []).length === 0
+                                ? <div style={{ fontSize: 11, color: 'var(--ink3)' }}>None in period</div>
+                                : wipHistory.consumed.map((c, i) => {
+                                  const wu = products.find(x=>x.code===selectedWIP)?.wip_unit === 'ea' ? 'ea' : 'g'
+                                  const q = wu === 'ea' ? Math.round(c.qty * 100) / 100 : Math.round(c.qty)
+                                  return (
+                                    <div key={i} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)', fontSize: 12 }}>
+                                      <div style={{ fontWeight: 600, color: 'var(--red, #b3412f)' }}>−{q} {wu}</div>
+                                      <div style={{ fontSize: 11, color: 'var(--ink3)' }}>{c.date} · {c.made} {c.code}</div>
+                                    </div>
+                                  )
+                                })
                               }
                             </div>
                           </div>

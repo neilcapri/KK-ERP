@@ -127,6 +127,25 @@ function getFridayISO(d = new Date()) {
   return fri.toLocaleDateString('en-CA')
 }
 
+// Local midnight at the start of this Monday, as a Date. The This Week box counts
+// stock movements by when they were ENTERED (created_at), because that is when
+// products.units actually changed — not by the date typed on the slip/batch.
+function getMondayStart(d = new Date()) {
+  const day = d.getDay()
+  const m = new Date(d)
+  m.setDate(d.getDate() + ((day === 0 ? -6 : 1) - day))
+  m.setHours(0, 0, 0, 0)
+  return m
+}
+
+// Date label for a dispatch line: the slip date, plus the day it was uploaded
+// when that differs (stock moves on upload day). e.g. "slip 12-07 · uploaded 12-05"
+function dispDateLabel(d) {
+  const slip = d.dispatches?.date || '—'
+  const up = d.created_at ? new Date(d.created_at).toLocaleDateString('en-CA') : null
+  return up && up !== slip ? `slip ${slip} · uploaded ${up}` : slip
+}
+
 // Latest date we accept as real: today + 14 days (local ISO).
 function maxDateISO() {
   const d = new Date(); d.setDate(d.getDate() + 14)
@@ -157,7 +176,7 @@ export default function Inventory() {
   const [selectedWIP, setSelectedWIP] = useState(null)
   const [wipHistory, setWIPHistory] = useState({ productions: [], usedIn: [], consumed: [] })
   const [dateRange, setDateRange] = useState(90)
-  const [productHistory, setProductHistory] = useState({ productions: [], dispatches: [], packed: [] })
+  const [productHistory, setProductHistory] = useState({ productions: [], dispatches: [], packed: [], adjustments: [] })
   const [rmHistory, setRMHistory] = useState({ sourcing: [], used: [], adjustments: [] })
   const [historyLoading, setHistoryLoading] = useState(false)
 
@@ -243,7 +262,10 @@ export default function Inventory() {
     // latest-date-on-top like Productions does — a slip entered late (e.g. from
     // a backlog of packing slips) used to jump to the top out of date order.
     filteredDisp.sort((a, b) => (b.dispatches?.date || '').localeCompare(a.dispatches?.date || ''))
-    setProductHistory({ productions: prod.data || [], dispatches: filteredDisp, packed: packed.data || [] })
+    // Manual stock EDITs (Inventory page) since Monday — they move stock too.
+    const adj = await supabase.from('stock_adjustments').select('old_value,new_value,reason,created_at')
+      .eq('type', 'fg').eq('item_code', code).gte('created_at', getMondayStart().toISOString())
+    setProductHistory({ productions: prod.data || [], dispatches: filteredDisp, packed: packed.data || [], adjustments: adj.error ? [] : (adj.data || []) })
     setHistoryLoading(false)
   }
 
@@ -438,17 +460,30 @@ export default function Inventory() {
   // right now means it's always consistent no matter when it's viewed, and
   // needs no new table. Also carries the actual per-entry rows (with customer
   // names on dispatches) so the week can be broken down, not just totalled.
+  // Opening = current − (made since Mon 00:00) + (dispatched since Mon 00:00)
+  // − (manual corrections since Mon 00:00), where "since" means ENTERED since
+  // Monday midnight. Counting by the typed date was wrong: a dispatch entered
+  // on Saturday but dated Monday had already left Monday's stock, yet was
+  // counted again as "this week" (HPCo, Dec 7: −360 → opening showed 995, real 635).
   const weekMonday = getMondayISO()
-  const weekToday = maxDateISO()
-  const inWeek = (dt) => (dt || '') >= weekMonday && (dt || '') <= weekToday
+  const mondayStart = getMondayStart()
+  const enteredThisWeek = (row, fallbackDate) => row.created_at
+    ? new Date(row.created_at) >= mondayStart
+    : (fallbackDate || '') >= weekMonday
   const weekSummary = selectedProduct ? (() => {
     const current = selectedProductData?.units ?? 0
-    const producedRows = productHistory.productions.filter(p => inWeek(p.date))
-    const dispatchRows = productHistory.dispatches.filter(d => inWeek(d.dispatches?.date))
+    const producedRows = productHistory.productions.filter(p => enteredThisWeek(p, p.date))
+    const dispatchRows = productHistory.dispatches.filter(d => enteredThisWeek(d, d.dispatches?.date))
+    // Dated this week but entered before Monday — shown for reference only,
+    // already out of Monday's stock so NOT counted.
+    const preEnteredRows = productHistory.dispatches.filter(d =>
+      !enteredThisWeek(d, d.dispatches?.date) && (d.dispatches?.date || '') >= weekMonday)
     const produced = producedRows.reduce((s, p) => s + (parseFloat(p.output_units) || 0), 0)
     const dispatched = dispatchRows.reduce((s, d) => s + (parseFloat(d.units_dispatched) || 0), 0)
-    const opening = current - produced + dispatched
-    return { monday: weekMonday, opening, produced, dispatched, current, producedRows, dispatchRows }
+    const adjustments = productHistory.adjustments || []
+    const adjNet = adjustments.reduce((s, a) => s + ((parseFloat(a.new_value) || 0) - (parseFloat(a.old_value) || 0)), 0)
+    const opening = Math.round((current - produced + dispatched - adjNet) * 100) / 100
+    return { monday: weekMonday, opening, produced, dispatched, adjNet, adjCount: adjustments.length, current, producedRows, dispatchRows, preEnteredRows }
   })() : null
 
   // Raw-material "This Week" box, anchored on Friday morning. Same idea as the
@@ -734,6 +769,7 @@ export default function Inventory() {
                             Started Monday with <strong>{weekSummary.opening}</strong> units
                             {' · '}<span style={{ color: 'var(--kk-green)' }}>+{weekSummary.produced} manufactured</span>
                             {' · '}<span style={{ color: 'var(--red)' }}>−{weekSummary.dispatched} dispatched</span>
+                            {weekSummary.adjCount > 0 && <>{' · '}<span style={{ color: 'var(--amber)' }}>{weekSummary.adjNet >= 0 ? '+' : ''}{weekSummary.adjNet} manual corrections</span></>}
                             {' · '}now <strong>{weekSummary.current}</strong>
                           </div>
                           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
@@ -760,12 +796,22 @@ export default function Inventory() {
                                   <div style={{ maxHeight: 260, overflowY: 'auto', paddingRight: 4 }}>
                                     {weekSummary.dispatchRows.map((d, i) => (
                                       <div key={i} style={{ fontSize: 11, padding: '3px 0', borderBottom: '1px solid var(--border)' }}>
-                                        <span style={{ color: 'var(--red)', fontWeight: 600 }}>−{d.units_dispatched}</span> units{d.viaCode ? ` (${d.viaCode})` : ''} · {d.dispatches?.customer_name || '—'} · {d.dispatches?.date}
+                                        <span style={{ color: 'var(--red)', fontWeight: 600 }}>−{d.units_dispatched}</span> units{d.viaCode ? ` (${d.viaCode})` : ''} · {d.dispatches?.customer_name || '—'} · {dispDateLabel(d)}
                                       </div>
                                     ))}
                                   </div>
                                 )
                               }
+                              {weekSummary.preEnteredRows.length > 0 && (
+                                <div style={{ marginTop: 6 }}>
+                                  <div style={{ fontSize: 10, color: 'var(--ink3)', marginBottom: 2 }}>Entered before Monday (already out of Monday's stock, not counted)</div>
+                                  {weekSummary.preEnteredRows.map((d, i) => (
+                                    <div key={i} style={{ fontSize: 11, padding: '3px 0', borderBottom: '1px solid var(--border)', color: 'var(--ink3)' }}>
+                                      −{d.units_dispatched} units{d.viaCode ? ` (${d.viaCode})` : ''} · {d.dispatches?.customer_name || '—'} · {dispDateLabel(d)}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -815,7 +861,7 @@ export default function Inventory() {
                                   <div key={i} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)', fontSize: 12 }}>
                                     <div style={{ fontWeight: 600, color: 'var(--red)' }}>-{d.units_dispatched} units</div>
                                     <div style={{ fontSize: 11, color: 'var(--ink2)' }}>{d.dispatches?.customer_name}</div>
-                                    <div style={{ fontSize: 11, color: 'var(--ink3)' }}>{d.dispatches?.date} · {d.qty} {d.viaCode ? `${d.viaCode} ` : ''}{d.dispatch_type}</div>
+                                    <div style={{ fontSize: 11, color: 'var(--ink3)' }}>{dispDateLabel(d)} · {d.qty} {d.viaCode ? `${d.viaCode} ` : ''}{d.dispatch_type}</div>
                                   </div>
                                 ))
                               }

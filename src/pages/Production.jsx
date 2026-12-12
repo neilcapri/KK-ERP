@@ -315,7 +315,7 @@ export default function Production() {
         const have = wip?.units || 0
         const unitLabel = need.unit === 'ea' ? ' ea' : 'g'
         if (!wip || have < need.qty) {
-          warns.push({ rm: (wip?.name || need.label) + ' [WIP]', needed: need.qty.toFixed(0) + unitLabel, have: (wip ? have.toFixed(0) + unitLabel : 'code ' + need.code + ' not found'), isWip: true })
+          warns.push({ rm: (wip?.name || need.label) + ' [WIP]', needed: need.qty.toFixed(0) + unitLabel, have: (wip ? have.toFixed(0) + unitLabel : 'code ' + need.code + ' not found'), short: wip ? shortBy(need.qty, have, 0, unitLabel) : null, isWip: true })
         }
       }
       return warns
@@ -339,7 +339,7 @@ export default function Production() {
         const have = wip.units || 0
         const unitLabel = item.unit === 'ea' ? ' ea' : 'g'
         if (have < needed) {
-          warns.push({ rm: (wip.name || item.rm_name) + ' [WIP]', needed: needed.toFixed(item.unit === 'ea' ? 2 : 0) + unitLabel, have: have.toFixed(item.unit === 'ea' ? 2 : 0) + unitLabel, isWip: true })
+          warns.push({ rm: (wip.name || item.rm_name) + ' [WIP]', needed: needed.toFixed(item.unit === 'ea' ? 2 : 0) + unitLabel, have: have.toFixed(item.unit === 'ea' ? 2 : 0) + unitLabel, short: shortBy(needed, have, item.unit === 'ea' ? 2 : 0, unitLabel), isWip: true })
         }
       }
     }
@@ -357,7 +357,7 @@ export default function Production() {
         if (neededInRMUnit == null) {
           warns.push({ rm: rmName + ' [RM]', needed: need.qty.toFixed(3) + ' ' + (need.unit || '?'), have: (rm.stock ?? 0) + ' ' + (rm.unit || '?') + ' — units don\'t match, needs review', isWip: false })
         } else if (rm.stock < neededInRMUnit) {
-          warns.push({ rm: rmName + ' [RM]', needed: neededInRMUnit.toFixed(3) + ' ' + (rm.unit || ''), have: (rm.stock || 0).toFixed(3) + ' ' + (rm.unit || ''), isWip: false })
+          warns.push({ rm: rmName + ' [RM]', needed: neededInRMUnit.toFixed(3) + ' ' + (rm.unit || ''), have: (rm.stock || 0).toFixed(3) + ' ' + (rm.unit || ''), short: shortBy(neededInRMUnit, rm.stock, 3, ' ' + (rm.unit || '')), isWip: false })
         }
       }
     }
@@ -932,7 +932,7 @@ export default function Production() {
               {rmWarnings.length > 0 && (
                 <div className="alert alert-red" style={{ flexDirection: 'column', gap: 4 }}>
                   <strong>⚠️ Insufficient RM stock:</strong>
-                  {rmWarnings.map((w,i) => <div key={i} style={{fontSize:11}}>{w.rm}: need {w.needed}, have {w.have}</div>)}
+                  {rmWarnings.map((w,i) => <div key={i} style={{fontSize:11}}>{w.rm}: need {w.needed}, have {w.have}{w.short && <strong>, short {w.short}</strong>}</div>)}
                 </div>
               )}
               <div className="field"><label>Notes</label><textarea value={form.notes} onChange={e => setForm(f=>({...f,notes:e.target.value}))} placeholder="Batch notes..." rows={2} /></div>
@@ -1328,7 +1328,7 @@ export default function Production() {
             {scheduleRMWarnings.length > 0 && (
               <div className="alert alert-red" style={{ flexDirection: 'column', gap: 4, marginBottom: 12 }}>
                 <strong>⚠️ Insufficient RM stock:</strong>
-                {scheduleRMWarnings.map((w,i) => <div key={i} style={{fontSize:11}}>{w.rm}: need {w.needed}, have {w.have}</div>)}
+                {scheduleRMWarnings.map((w,i) => <div key={i} style={{fontSize:11}}>{w.rm}: need {w.needed}, have {w.have}{w.short && <strong>, short {w.short}</strong>}</div>)}
               </div>
             )}
             {scheduleRMWarnings.length === 0 && schedForm.product_code && schedForm.planned_input && (
@@ -1385,7 +1385,7 @@ export default function Production() {
             {editRMWarnings.length > 0 && (
               <div className="alert alert-red" style={{ flexDirection: 'column', gap: 4, marginBottom: 12 }}>
                 <strong>⚠️ Insufficient RM stock:</strong>
-                {editRMWarnings.map((w,i) => <div key={i} style={{fontSize:11}}>{w.rm}: need {w.needed}, have {w.have}</div>)}
+                {editRMWarnings.map((w,i) => <div key={i} style={{fontSize:11}}>{w.rm}: need {w.needed}, have {w.have}{w.short && <strong>, short {w.short}</strong>}</div>)}
               </div>
             )}
             {editRMWarnings.length === 0 && editForm.product_code && editForm.planned_input && (
@@ -1427,6 +1427,13 @@ function DailyTotal({ rows, products, isAdmin }) {
   )
 }
 
+// How much is missing for an RM/WIP warning: need − have, formatted like the
+// need/have values (same decimals and unit). Returns null when nothing is short.
+function shortBy(needed, have, decimals, unitLabel) {
+  const gap = (parseFloat(needed) || 0) - (parseFloat(have) || 0)
+  return gap > 0 ? gap.toFixed(decimals) + unitLabel : null
+}
+
 function ScheduleRow({ s, allSchedule, statusColors, onStatusChange, onDelete, onEdit, calcOutput, onStart }) {
   const { isAdmin } = useAuth()
   const [rmStatus, setRMStatus] = useState(null)
@@ -1451,7 +1458,7 @@ function ScheduleRow({ s, allSchedule, statusColors, onStatusChange, onDelete, o
           const wip = wipProduct || (wipProds || []).find(w => w.code === wipCode)
           if (wip) {
             const needed = item.qty_per_unit * out
-            if ((wip.units || 0) < needed) warns.push({ rm: (wip.name || wipCode) + ' [WIP]', needed: needed.toFixed(item.unit === 'ea' ? 2 : 0) + (item.unit === 'ea' ? ' ea' : 'g'), have: (wip.units || 0).toFixed(item.unit === 'ea' ? 2 : 0) + (item.unit === 'ea' ? ' ea' : 'g'), isWip: true })
+            if ((wip.units || 0) < needed) warns.push({ rm: (wip.name || wipCode) + ' [WIP]', needed: needed.toFixed(item.unit === 'ea' ? 2 : 0) + (item.unit === 'ea' ? ' ea' : 'g'), have: (wip.units || 0).toFixed(item.unit === 'ea' ? 2 : 0) + (item.unit === 'ea' ? ' ea' : 'g'), short: shortBy(needed, wip.units, item.unit === 'ea' ? 2 : 0, item.unit === 'ea' ? ' ea' : 'g'), isWip: true })
           }
         }
       }
@@ -1463,7 +1470,7 @@ function ScheduleRow({ s, allSchedule, statusColors, onStatusChange, onDelete, o
           if (!rm) { warns.push({ rm: item.rm_name + ' [RM]', needed: (item.qty_per_unit * out).toFixed(3) + ' ' + (item.unit || ''), have: 'no match in Raw Materials', isWip: false }); continue }
           const neededInRMUnit = convertBomQty(item.qty_per_unit * out, item.unit, rm.unit)
           if (neededInRMUnit == null) warns.push({ rm: item.rm_name + ' [RM]', needed: (item.qty_per_unit * out) + ' ' + (item.unit || '?'), have: (rm.stock ?? 0) + ' ' + (rm.unit || '?') + ' — units mismatch', isWip: false })
-          else if (rm.stock < neededInRMUnit) warns.push({ rm: item.rm_name + ' [RM]', needed: neededInRMUnit.toFixed(3) + ' ' + (rm.unit || ''), have: (rm.stock || 0).toFixed(3) + ' ' + (rm.unit || ''), isWip: false })
+          else if (rm.stock < neededInRMUnit) warns.push({ rm: item.rm_name + ' [RM]', needed: neededInRMUnit.toFixed(3) + ' ' + (rm.unit || ''), have: (rm.stock || 0).toFixed(3) + ' ' + (rm.unit || ''), short: shortBy(neededInRMUnit, rm.stock, 3, ' ' + (rm.unit || '')), isWip: false })
         }
       }
       setRMStatus(warns)
@@ -1484,7 +1491,7 @@ function ScheduleRow({ s, allSchedule, statusColors, onStatusChange, onDelete, o
           : rmStatus.length === 0 ? <span style={{fontSize:11,color:'var(--green)'}}>✅ All OK</span>
           : rmStatus.map((w,i) => (
             <div key={i} style={{fontSize:10,color:'var(--red)',lineHeight:1.6}}>
-              ⚠️ {w.rm}: need {w.needed}, have {w.have}
+              ⚠️ {w.rm}: need {w.needed}, have {w.have}{w.short && <strong>, short {w.short}</strong>}
             </div>
           ))
         }

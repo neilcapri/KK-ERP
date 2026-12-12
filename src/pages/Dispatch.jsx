@@ -316,7 +316,35 @@ export default function Dispatch() {
   const [editItems, setEditItems] = useState([])
   const [editSaving, setEditSaving] = useState(false)
 
+  // History search: customer name or invoice #. Searches the database, not just
+  // the 100 most recent dispatches loaded above, so older dispatches are found too.
+  const [search, setSearch] = useState('')
+  const [searchResults, setSearchResults] = useState(null) // null = not searching
+  const [searching, setSearching] = useState(false)
+
   useEffect(() => { loadData() }, [])
+
+  // Re-runs when the text changes (after a short pause) and whenever the
+  // dispatch list reloads, so an edit or delete shows up in the results too.
+  useEffect(() => {
+    // Characters that would break Supabase's .or() filter syntax are dropped.
+    const q = search.trim().replace(/[,()%*\\]/g, ' ').trim()
+    if (!q) { setSearchResults(null); setSearching(false); return }
+    let cancelled = false
+    setSearching(true)
+    const t = setTimeout(async () => {
+      const { data, error } = await supabase
+        .from('dispatches')
+        .select('*,dispatch_items(*)')
+        .or(`customer_name.ilike.%${q}%,invoice_number.ilike.%${q}%`)
+        .order('date', { ascending: false })
+        .limit(200)
+      if (cancelled) return
+      setSearchResults(error ? [] : (data || []))
+      setSearching(false)
+    }, 300)
+    return () => { cancelled = true; clearTimeout(t) }
+  }, [search, dispatches])
 
   async function loadData() {
     await loadProductConfig()
@@ -903,7 +931,24 @@ export default function Dispatch() {
 
         {view === 'history' && (
           <div className="card">
-            <div className="card-title">Recent Dispatches</div>
+            <div className="card-title">{searchResults ? 'Search Results' : 'Recent Dispatches'}</div>
+            <div style={{ display:'flex', gap:8, alignItems:'center', marginBottom:12 }}>
+              <input
+                type="text"
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+                placeholder="🔍 Search customer or invoice #"
+                style={{ ...sel, flex:1, fontSize:13 }}
+              />
+              {search && (
+                <button className="btn btn-secondary btn-sm" onClick={() => setSearch('')}>Clear</button>
+              )}
+            </div>
+            {search.trim() && (
+              <div style={{ fontSize:11, color:'var(--ink3)', marginBottom:8, fontFamily:'var(--mono)' }}>
+                {searching ? 'Searching...' : `${searchResults?.length || 0} dispatch(es) found${searchResults?.length === 200 ? ' (showing first 200)' : ''}`}
+              </div>
+            )}
             <div className="table-wrap">
               <table>
                 <thead>
@@ -914,7 +959,10 @@ export default function Dispatch() {
                   </tr>
                 </thead>
                 <tbody>
-                  {dispatches.map(d => (
+                  {searchResults && !searching && searchResults.length === 0 && (
+                    <tr><td colSpan={7} style={{ textAlign:'center', padding:20, color:'var(--ink3)', fontSize:12 }}>No dispatches match "{search.trim()}"</td></tr>
+                  )}
+                  {(searchResults || dispatches).map(d => (
                     <React.Fragment key={d.id}>
                       <tr style={{ background: expandedId === d.id ? 'var(--surface2)' : '' }}>
                         <td style={{fontSize:11,color:'var(--ink3)',cursor:'pointer'}} onClick={() => setExpandedId(expandedId === d.id ? null : d.id)}>{expandedId === d.id ? '▼' : '▶'}</td>

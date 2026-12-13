@@ -38,12 +38,12 @@ function getStartDate(days) {
   return localISO(d)
 }
 
-// ── Week / month helpers (all local dates, weeks run Monday–Sunday) ──
+// ── Week / month helpers (all local dates, weeks run Saturday–Friday) ──
 const BD_MONTHS = 12
 const BD_WEEKS = 13
 const parseISO = (s) => new Date(s + 'T00:00:00')
 const addDays = (iso, n) => { const d = parseISO(iso); d.setDate(d.getDate() + n); return localISO(d) }
-const mondayOf = (iso) => { const d = parseISO(iso); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return localISO(d) }
+const weekStartOf = (iso) => { const d = parseISO(iso); d.setDate(d.getDate() - ((d.getDay() + 1) % 7)); return localISO(d) } // Saturday of that week
 const daysInMonthOf = (iso) => { const d = parseISO(iso); return new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate() }
 const firstOfMonth = (offset = 0) => { const n = new Date(); return localISO(new Date(n.getFullYear(), n.getMonth() + offset, 1)) }
 const lastOfMonth = (iso) => { const d = parseISO(iso); return localISO(new Date(d.getFullYear(), d.getMonth() + 1, 0)) }
@@ -210,13 +210,13 @@ export default function Expenses() {
   async function loadBreakdown() {
     setBdLoading(true)
     const monthStart = firstOfMonth(-(BD_MONTHS - 1))
-    const weekStart = addDays(mondayOf(today()), -7 * (BD_WEEKS - 1))
+    const weekStart = addDays(weekStartOf(today()), -7 * (BD_WEEKS - 1))
     const from = minISO(monthStart, weekStart)
     const [tx, src, ord, time] = await Promise.all([
       fetchAll(() => supabase.from('financial_transactions').select('id,date,type,category,amount').gte('date', from).order('date').order('id')),
       fetchAll(() => supabase.from('sourcing').select('id,date,cost').gte('date', from).order('date').order('id')),
       fetchAll(() => supabase.from('orders').select('id,dispatch_date,total_value').gte('dispatch_date', from).order('dispatch_date').order('id')),
-      fetchAll(() => supabase.from('time_entries').select('employee_id, hours_worked, clock_in').gte('clock_in', from + 'T00:00:00').order('clock_in')),
+      fetchAll(() => supabase.from('time_entries').select('employee_id, hours_worked, clock_in').gte('clock_in', new Date(from + 'T00:00:00').toISOString()).order('clock_in')),
     ])
     setBd({ tx: tx.data || [], src: src.data || [], ord: ord.data || [], time: time.data || [] })
     setBdLoading(false)
@@ -380,9 +380,9 @@ export default function Expenses() {
   const bdWeekRows = useMemo(() => {
     if (!bdItems) return []
     const t = today()
-    const thisMon = mondayOf(t)
+    const thisWkStart = weekStartOf(t)
     return Array.from({ length: BD_WEEKS }, (_, i) => {
-      const start = addDays(thisMon, -7 * i)
+      const start = addDays(thisWkStart, -7 * i)
       const fullEnd = addDays(start, 6)
       const current = i === 0
       const end = current ? t : fullEnd
@@ -397,7 +397,7 @@ export default function Expenses() {
     const lmStart = firstOfMonth(-1)
     const lmEnd = addDays(lmStart, Math.min(parseISO(t).getDate(), daysInMonthOf(lmStart)) - 1)
     const lastMonthSoFar = periodTotals(bdItems, activeFixed, lmStart, lmEnd, 1)
-    const lwStart = addDays(mondayOf(t), -7)
+    const lwStart = addDays(weekStartOf(t), -7)
     const lwEnd = addDays(t, -7)
     const lastWeekSoFar = periodTotals(bdItems, activeFixed, lwStart, lwEnd, weekShare(lwStart, lwEnd))
     return { lastMonthSoFar, lastWeekSoFar, lmEnd, lwEnd }
@@ -443,7 +443,7 @@ export default function Expenses() {
       ws['!cols'] = header.map((h, i) => ({ wch: i === 0 ? 24 : Math.max(12, h.length + 2) }))
       XLSX.utils.book_append_sheet(wb, ws, name)
     }
-    sheet('Weekly', bdWeekRows, 'Week (Mon–Sun)')
+    sheet('Weekly', bdWeekRows, 'Week (Sat–Fri)')
     sheet('Monthly', bdMonthRows, 'Month')
     XLSX.writeFile(wb, `KK_Expenses_Week_Month_${today()}.xlsx`)
   }
@@ -758,7 +758,7 @@ Reply with ONLY one JSON object, no markdown, no commentary:
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
                 <div className="card-title" style={{ margin: 0 }}>
                   Expenses by {bdMode === 'week' ? 'Week' : 'Month'}
-                  <span style={{ color: 'var(--ink3)', fontWeight: 400 }}> — last {bdMode === 'week' ? `${BD_WEEKS} weeks (Mon–Sun)` : `${BD_MONTHS} months`}{bdLoading ? ' · refreshing…' : ''}</span>
+                  <span style={{ color: 'var(--ink3)', fontWeight: 400 }}> — last {bdMode === 'week' ? `${BD_WEEKS} weeks (Sat–Fri)` : `${BD_MONTHS} months`}{bdLoading ? ' · refreshing…' : ''}</span>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <button style={btnStyle(bdMode === 'week')} onClick={() => setBdMode('week')}>Weekly</button>

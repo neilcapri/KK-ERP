@@ -1198,13 +1198,14 @@ async function readOrderWithAI(content, products, customerName = '', isImage = f
     + '[\n'
     + '  {"product_name": "exact name", "quantity": 12, "quantity_type": "packs", "is_bulk": false, "product_code": "MATCHED_CODE", "matched": true}\n'
     + ']\n'
-    + 'Return ONLY the JSON array, no other text.'
+    + 'Return ONLY the JSON array, no other text.\n\n'
+    + 'IMPORTANT: Submit the items by calling the record_order_items tool. Do not ask questions; if unsure of a code, set matched=false.'
   const isPDF = fileType === 'application/pdf'
   const messages = isImage
     ? [{ role: 'user', content: [isPDF ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: content } } : { type: 'image', source: { type: 'base64', media_type: fileType, data: content } }, { type: 'text', text: prompt }] }]
     : [{ role: 'user', content: 'This is a customer order:\n\n' + content + '\n\n' + prompt }]
-  // Force a structured answer: Claude must call this tool, so the reply is
-  // always a JSON list of items (no prose, no questions back).
+  // Structured answer: Claude is told to call this tool (forced tool_choice
+  // is not supported on the current model), with a text fallback below.
   const orderTool = {
     name: 'record_order_items',
     description: 'Record every line item from the customer order.',
@@ -1233,7 +1234,7 @@ async function readOrderWithAI(content, products, customerName = '', isImage = f
   const response = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: API_HEADERS,
-    body: JSON.stringify({ model: AI_MODEL, max_tokens: 4000, messages, tools: [orderTool], tool_choice: { type: 'tool', name: 'record_order_items' } })
+    body: JSON.stringify({ model: AI_MODEL, max_tokens: 4000, messages, tools: [orderTool], tool_choice: { type: 'auto' } })
   })
   const data = await response.json()
   if (!response.ok) throw new Error('API ' + response.status + ': ' + JSON.stringify(data))

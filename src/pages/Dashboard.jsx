@@ -22,22 +22,27 @@ const DAY_ZONES = {
   Friday:    ['City'],
 }
 
+// Local (Toronto) YYYY-MM-DD — toISOString() is UTC and rolls to tomorrow after ~7pm
+function localDate(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+}
+
 function getTomorrow() {
   const d = new Date()
   d.setDate(d.getDate() + 1)
-  return d.toISOString().split('T')[0]
+  return localDate(d)
 }
 
+// KK week runs Saturday → Friday
 function getWeekBounds() {
   const now = new Date()
-  const day = now.getDay()
-  const monday = new Date(now)
-  monday.setDate(now.getDate() - (day === 0 ? 6 : day - 1))
-  monday.setHours(0,0,0,0)
-  const sunday = new Date(monday)
-  sunday.setDate(monday.getDate() + 6)
-  sunday.setHours(23,59,59,999)
-  return { monday, sunday }
+  const saturday = new Date(now)
+  saturday.setDate(now.getDate() - ((now.getDay() + 1) % 7))
+  saturday.setHours(0,0,0,0)
+  const friday = new Date(saturday)
+  friday.setDate(saturday.getDate() + 6)
+  friday.setHours(23,59,59,999)
+  return { saturday, friday }
 }
 
 export default function Dashboard() {
@@ -71,9 +76,9 @@ export default function Dashboard() {
     setLoading(true)
     try {
       const tomorrow = getTomorrow()
-      const { monday, sunday } = getWeekBounds()
-      const weekStart = monday.toISOString().split('T')[0]
-      const weekEnd   = sunday.toISOString().split('T')[0]
+      const { saturday, friday } = getWeekBounds()
+      const weekStart = localDate(saturday)
+      const weekEnd   = localDate(friday)
       const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0]
 
       const [fgRes, rmRes, actRes, packRes, weekRes, custRes] = await Promise.all([
@@ -146,9 +151,9 @@ export default function Dashboard() {
       if (isAdmin) {
         const weeks = []
         for (let i = 4; i >= 0; i--) {
-          const wStart = new Date(monday); wStart.setDate(monday.getDate() - i*7)
+          const wStart = new Date(saturday); wStart.setDate(saturday.getDate() - i*7)
           const wEnd   = new Date(wStart); wEnd.setDate(wStart.getDate() + 6)
-          weeks.push({ label: i === 0 ? 'This wk' : 'Wk -'+i, start: wStart.toISOString().split('T')[0], end: wEnd.toISOString().split('T')[0] })
+          weeks.push({ label: i === 0 ? 'This wk' : 'Wk -'+i, start: localDate(wStart), end: localDate(wEnd) })
         }
         const revData = await Promise.all(weeks.map(w =>
           supabase.from('orders')

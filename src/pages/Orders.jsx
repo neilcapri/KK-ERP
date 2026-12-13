@@ -515,21 +515,22 @@ function buildBulkSheet(wb, orders, weekLabel, includePricing) {
 }
 
 
+// Order week runs Sunday → Saturday
 function getWeekBounds(offset = 0) {
-  const now = new Date(); const day = now.getDay(); const monday = new Date(now)
-  monday.setDate(now.getDate() - (day === 0 ? 6 : day - 1) + (offset * 7)); monday.setHours(0, 0, 0, 0)
-  const sunday = new Date(monday); sunday.setDate(monday.getDate() + 6); sunday.setHours(23, 59, 59, 999)
-  return { monday, sunday }
+  const now = new Date(); const start = new Date(now)
+  start.setDate(now.getDate() - now.getDay() + (offset * 7)); start.setHours(0, 0, 0, 0)
+  const end = new Date(start); end.setDate(start.getDate() + 6); end.setHours(23, 59, 59, 999)
+  return { start, end }
 }
 function getWeekLabel(offset = 0) {
-  const { monday, sunday } = getWeekBounds(offset)
+  const { start, end } = getWeekBounds(offset)
   const fmt = d => d.toLocaleString('en-CA', { month: 'short', day: 'numeric' })
-  return fmt(monday) + '\u2013' + fmt(sunday) + ', ' + monday.getFullYear()
+  return fmt(start) + '\u2013' + fmt(end) + ', ' + start.getFullYear()
 }
 function isWeekOrder(order, offset = 0) {
   if (!order.dispatch_date) return false // undated orders don't auto-appear
-  const { monday, sunday } = getWeekBounds(offset)
-  const d = new Date(order.dispatch_date + 'T00:00:00'); return d >= monday && d <= sunday
+  const { start, end } = getWeekBounds(offset)
+  const d = new Date(order.dispatch_date + 'T00:00:00'); return d >= start && d <= end
 }
 
 // Pack size (UNITS_PER_PACK_MAP) and tray yield (TRAY_YIELD_MAP) used to be hard-coded

@@ -16,9 +16,9 @@ function getStartDate(days) {
 
 function getWeekLabel(dateStr) {
   const d = new Date(dateStr + 'T12:00:00')
-  const monday = new Date(d)
-  monday.setDate(d.getDate() - (d.getDay() === 0 ? 6 : d.getDay() - 1))
-  return monday.toLocaleDateString('en-CA', { month: 'short', day: 'numeric' })
+  const saturday = new Date(d) // KK week runs Saturday → Friday
+  saturday.setDate(d.getDate() - ((d.getDay() + 1) % 7))
+  return saturday.toLocaleDateString('en-CA', { month: 'short', day: 'numeric' })
 }
 
 // Derive pack count from an order_item row — mirrors the order sheet logic

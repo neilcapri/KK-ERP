@@ -17,25 +17,41 @@ function sellableQty(code, units) {
   return Math.round(units / ps)
 }
 
+// Local (Toronto) YYYY-MM-DD. toISOString() is UTC, which rolls over to
+// tomorrow after ~7pm and shifts every range by a day.
+function localDate(d) {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+// Local midnight / end-of-day for a YYYY-MM-DD, as a UTC ISO timestamp,
+// for filtering timestamptz columns like time_entries.clock_in.
+function localDayStartISO(dateStr) { return new Date(dateStr + 'T00:00:00').toISOString() }
+function localDayEndISO(dateStr)   { return new Date(dateStr + 'T23:59:59.999').toISOString() }
+
 function getRange(period, customDate) {
   if (customDate) {
     return { start: customDate, end: customDate }
   }
   const now = new Date()
   if (period === 'day') {
-    const today = now.toISOString().split('T')[0]
+    const today = localDate(now)
     return { start: today, end: today }
   }
   if (period === 'week') {
-    const day = now.getDay()
-    const monday = new Date(now)
-    monday.setDate(now.getDate() - (day === 0 ? 6 : day - 1))
-    monday.setHours(0,0,0,0)
-    return { start: monday.toISOString().split('T')[0], end: now.toISOString().split('T')[0] }
+    // KK week runs Saturday → Friday. Days back to the most recent Saturday:
+    // Sat=0, Sun=1, Mon=2 … Fri=6
+    const daysSinceSat = (now.getDay() + 1) % 7
+    const saturday = new Date(now)
+    saturday.setDate(now.getDate() - daysSinceSat)
+    saturday.setHours(0,0,0,0)
+    return { start: localDate(saturday), end: localDate(now) }
   }
   if (period === 'month') {
     const start = new Date(now.getFullYear(), now.getMonth(), 1)
-    return { start: start.toISOString().split('T')[0], end: now.toISOString().split('T')[0] }
+    return { start: localDate(start), end: localDate(now) }
   }
 }
 
@@ -57,8 +73,8 @@ export default function LabourVsProduction() {
       const { data: entries } = await supabase
         .from('time_entries')
         .select('employee_id, hours_worked, clock_in')
-        .gte('clock_in', start + 'T00:00:00')
-        .lte('clock_in', end + 'T23:59:59')
+        .gte('clock_in', localDayStartISO(start))
+        .lte('clock_in', localDayEndISO(end))
 
       let labourCost = 0, totalHours = 0
       if (entries?.length) {

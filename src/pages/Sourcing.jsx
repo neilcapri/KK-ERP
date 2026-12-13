@@ -794,7 +794,7 @@ export function Reports() {
   const [activeReport, setActiveReport] = useState('fg')
 
   const [labourRange, setLabourRange] = useState('week')
-  const [labourDate, setLabourDate] = useState(new Date().toISOString().split('T')[0].slice(0,7))
+  const [labourDate, setLabourDate] = useState((() => { const n = new Date(); return n.getFullYear() + '-' + String(n.getMonth() + 1).padStart(2, '0') })())
   const [labourCustomStart, setLabourCustomStart] = useState('')
   const [labourCustomEnd, setLabourCustomEnd] = useState('')
   const [labourData, setLabourData] = useState([])
@@ -825,11 +825,13 @@ export function Reports() {
       const end = y + '-' + String(m).padStart(2,'0') + '-' + lastDay
       return { start, end }
     }
-    const d = new Date(labourDate + '-01' || new Date())
-    const day = d.getDay()
-    const mon = new Date(d); mon.setDate(d.getDate() - (day === 0 ? 6 : day - 1))
-    const sun = new Date(mon); sun.setDate(mon.getDate() + 6)
-    return { start: mon.toISOString().split('T')[0], end: sun.toISOString().split('T')[0] }
+    // Week = Saturday → Friday. Current month → this week; past month → its first week.
+    const ld = (x) => x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0')
+    const now = new Date()
+    const d = labourDate === ld(now).slice(0, 7) ? now : new Date(labourDate + '-01T00:00:00')
+    const sat = new Date(d); sat.setDate(d.getDate() - ((d.getDay() + 1) % 7))
+    const fri = new Date(sat); fri.setDate(sat.getDate() + 6)
+    return { start: ld(sat), end: ld(fri) }
   }
 
   async function loadLabourVsProduction() {
@@ -838,7 +840,7 @@ export function Reports() {
 
     const [prodRes, timeRes, empRes] = await Promise.all([
       supabase.from('productions').select('date, product_code, output_units').gte('date', start).lte('date', end).order('date'),
-      supabase.from('time_entries').select('clock_in, clock_out, hours_worked, employee_id').gte('clock_in', start + 'T00:00:00').lte('clock_in', end + 'T23:59:59'),
+      supabase.from('time_entries').select('clock_in, clock_out, hours_worked, employee_id').gte('clock_in', new Date(start + 'T00:00:00').toISOString()).lte('clock_in', new Date(end + 'T23:59:59.999').toISOString()),
       supabase.from('employees').select('id, hourly_rate'),
     ])
 

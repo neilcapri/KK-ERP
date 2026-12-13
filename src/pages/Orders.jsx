@@ -80,6 +80,18 @@ const RETAIL_COLS = [
   { code: 'VPB2P', name: 'Pistachio 2 Pack' }, { code: 'PNF2P', name: "No'tella Fudge 2 Pack" }, { code: 'VPCAN2P', name: 'Pecan Pie 2 Pack' },
 ]
 
+// Retail Packs column widths from the KK Order Sheet Formatting Reference
+const RETAIL_REF_WIDTHS = {
+  PBB: 17.67, PCC: 16.50, 'NALCO-S': 17.33, 'NALCO-D': 15.00, NALCOB: 14.67, NBFB: 13.17,
+  TRFC: 19.17, KLRCKE: 15.83, KCCKE: 13.50, PVFB: 16.17, PVBB: 14.67, KPL: 13.33, GBL: 11.33,
+  KSCD: 15.50, VPBD: 14.83, PCrt: 15.33, VSCS: 17.00, TRFCS: 14.83, HRCS: 15.33,
+  POS: 19.00, PGCo: 13.67, PVHC: 16.00, HPCo: 14.33, KCOC: 17.50, KSCo: 16.67, KAB: 14.50,
+  KWAL: 17.83, KABIS: 13.67, PVBRG: 14.33, PVBR: 14.83, VPCAN: 13.50, PNF: 15.33, VPB: 13.00,
+  TMC: 13.00, PRMC: 14.50, CMC: 13.00, LMC: 14.33, TCKCU: 15.17, KSCKCU: 17.83, LCKCU: 16.50,
+  CCKCU: 13.00, CCB: 17.33, WSBIS: 18.17, COBIS: 13.00, SFNL: 13.00, CCBS: 14.83, PRMNTBG: 18.00,
+  VPB2P: 13.00, PNF2P: 13.00, VPCAN2P: 13.00,
+}
+
 const BULK_COLS = [
   // CUPCAKES
   { code: 'KCC', name: 'Keto Chocolate Cupcake' }, { code: 'KVC', name: 'Keto Vanilla Cupcake' },
@@ -434,17 +446,39 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
   traysRow.push('')
   rows.push(traysRow)
   XLSX.utils.sheet_add_aoa(ws, rows, { origin: 'A1' }); ws['!merges'] = merges
-  const colWidths = [{ wch: 42 }]
+  // Column widths per KK Order Sheet Formatting Reference (exact Excel widths).
+  // Products not in the reference (KLR, KHD) and the Notes column keep their previous widths.
+  const colWidths = [{ width: 70.83 }]
   const perColWidths = [29,28,27,24,29,13,13,33,28,27,24,25,28,25,25,29,13,28,25,32,28,32,33,32,33,38,25,26,27,22,25,22,27,28,13,13,13,13,34,28,13,28,13,28,13,13,13,13]
-  for (let i = 0; i < RETAIL_COLS.length; i++) colWidths.push({ wch: perColWidths[i] || 13 })
-  if (includePricing) colWidths.push({ wch: 14 })
+  for (let i = 0; i < RETAIL_COLS.length; i++) {
+    const ref = RETAIL_REF_WIDTHS[RETAIL_COLS[i].code]
+    colWidths.push(ref ? { width: ref } : { wch: perColWidths[i] || 13 })
+  }
+  if (includePricing) colWidths.push({ width: 14 })
   colWidths.push({ wch: 32 })
-  ws['!cols'] = colWidths; ws['!rows'] = [{ hpt: 32 }, { hpt: 70 }, { hpt: 80 }]
+  ws['!cols'] = colWidths; ws['!rows'] = [{ hpt: 32 }, { hpt: 70 }, { hpt: 177 }]
   for (let i = 3; i < rows.length; i++) { if (!ws['!rows'][i]) ws['!rows'][i] = {}; ws['!rows'][i].hpt = 61 }
   // Slightly smaller for the summary rows at bottom
   ws['!rows'][grandTotalIdx + 1] = { hpt: 40 }
   ws['!rows'][grandTotalIdx + 2] = { hpt: 40 }
   applyStyles(ws, rows.length, numCols, dayRowIdxs, totalRowIdxs, storeRowIdxs, includePricing, grandTotalIdx, 2, notesColIdx, catColorByCol)
+  // Formatting reference overrides (Retail Packs only):
+  //   Row 3 headers — Calibri 24 bold · Column A — Calibri 24 · order quantities — 30
+  const setFont = (addr, sz, bold) => {
+    const c = ws[addr]; if (!c || !c.s) return
+    c.s = { ...c.s, font: { ...(c.s.font || {}), name: 'Calibri', sz, ...(bold !== undefined ? { bold } : {}) } }
+  }
+  const orderValueColIdx = includePricing ? notesColIdx - 1 : -1
+  for (let c = 0; c < numCols; c++) setFont(XLSX.utils.encode_cell({ r: 2, c }), 24, true)
+  for (let r = 3; r < rows.length; r++) {
+    setFont(XLSX.utils.encode_cell({ r, c: 0 }), 24)
+    if (!storeRowIdxs.has(r)) continue
+    for (let c = 1; c <= RETAIL_COLS.length; c++) {
+      if (c === orderValueColIdx || c === notesColIdx) continue
+      const addr = XLSX.utils.encode_cell({ r, c })
+      if (ws[addr] && ws[addr].v) setFont(addr, 30)
+    }
+  }
   XLSX.utils.book_append_sheet(wb, ws, 'Retail Packs')
 }
 

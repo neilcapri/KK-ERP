@@ -748,7 +748,7 @@ async function stockCheckPackingList(ordersInput) {
       const availableInThisSku = Math.floor(freezerUnits * alias.unitsPerBase)
       const ready = Math.min(r.qty, availableInThisSku)
       const toManufacture = Math.max(0, r.qty - availableInThisSku)
-      return { ...r, ready, toPack: 0, toManufacture }
+      return { ...r, inStock: availableInThisSku, ready, toPack: 0, toManufacture }
     }
     const ps = UNITS_PER_PACK_MAP[r.code] || 1
     const prod = stockMap[r.code] || {}
@@ -759,7 +759,7 @@ async function stockCheckPackingList(ordersInput) {
     const freezerPacks = Math.floor(freezerUnits / ps)
     const toPack = Math.min(shortAfterPacked, freezerPacks)   // in the freezer — just needs packing
     const toManufacture = Math.max(0, shortAfterPacked - freezerPacks) // needs baking from scratch
-    return { ...r, ready, toPack, toManufacture }
+    return { ...r, inStock: packedStock + freezerPacks, ready, toPack, toManufacture }
   })
   const bulkWithStock = bulk.map(r => {
     const alias = STOCK_ALIAS[r.code]
@@ -770,7 +770,7 @@ async function stockCheckPackingList(ordersInput) {
     const availableInThisSku = Math.floor(freezerUnits * unitsPerBase)
     const ready = Math.min(r.qty, availableInThisSku)
     const toManufacture = Math.max(0, r.qty - availableInThisSku)
-    return { ...r, ready, toPack: 0, toManufacture }
+    return { ...r, inStock: availableInThisSku, ready, toPack: 0, toManufacture }
   })
   return { packs: packsWithStock, bulk: bulkWithStock }
 }
@@ -799,12 +799,13 @@ async function printPackingListHTML(ordersInput) {
       const rowClass = r.toManufacture > 0 ? ' class="short"' : (r.toPack > 0 ? ' class="topack"' : '')
       return '<tr' + rowClass + '><td class="chk"><input type="checkbox" /></td><td>' + escapeHtmlPL(r.name) + ' <span class="code">(' + escapeHtmlPL(r.code) + ')</span></td>' +
         '<td class="qty">' + r.qty + ' ' + unitLabel + '</td>' +
+        '<td class="qty">' + r.inStock + ' ' + unitLabel + '</td>' +
         '<td class="qty">' + r.ready + ' ' + unitLabel + '</td>' +
         '<td class="qty">' + (isBulk ? '&mdash;' : (r.toPack > 0 ? r.toPack + ' ' + unitLabel : '&mdash;')) + '</td>' +
         '<td class="qty">' + (r.toManufacture > 0 ? r.toManufacture + ' ' + unitLabel : '&mdash;') + '</td>' +
         '<td>' + statusHtml + '</td></tr>'
     }).join('')
-    return '<table><thead><tr><th class="chk"></th><th>Product</th><th class="qty">Needed</th><th class="qty">Ready</th><th class="qty">To Pack</th><th class="qty">To Manufacture</th><th>Status</th></tr></thead><tbody>' + trs + '</tbody></table>'
+    return '<table><thead><tr><th class="chk"></th><th>Product</th><th class="qty">Needed</th><th class="qty">In Stock</th><th class="qty">Ready</th><th class="qty">To Pack</th><th class="qty">To Manufacture</th><th>Status</th></tr></thead><tbody>' + trs + '</tbody></table>'
   }
 
   const banner = needsManufacture.length

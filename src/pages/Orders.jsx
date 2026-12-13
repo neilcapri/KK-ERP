@@ -1203,15 +1203,61 @@ async function readOrderWithAI(content, products, customerName = '', isImage = f
   const messages = isImage
     ? [{ role: 'user', content: [isPDF ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: content } } : { type: 'image', source: { type: 'base64', media_type: fileType, data: content } }, { type: 'text', text: prompt }] }]
     : [{ role: 'user', content: 'This is a customer order:\n\n' + content + '\n\n' + prompt }]
-  const response = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: API_HEADERS, body: JSON.stringify({ model: AI_MODEL, max_tokens: 2000, messages }) })
+  // Force a structured answer: Claude must call this tool, so the reply is
+  // always a JSON list of items (no prose, no questions back).
+  const orderTool = {
+    name: 'record_order_items',
+    description: 'Record every line item from the customer order.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              product_name: { type: 'string' },
+              quantity: { type: 'number' },
+              quantity_type: { type: 'string' },
+              is_bulk: { type: 'boolean' },
+              product_code: { type: 'string' },
+              matched: { type: 'boolean' }
+            },
+            required: ['product_name', 'quantity']
+          }
+        }
+      },
+      required: ['items']
+    }
+  }
+  const response = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: API_HEADERS,
+    body: JSON.stringify({ model: AI_MODEL, max_tokens: 4000, messages, tools: [orderTool], tool_choice: { type: 'tool', name: 'record_order_items' } })
+  })
   const data = await response.json()
   if (!response.ok) throw new Error('API ' + response.status + ': ' + JSON.stringify(data))
+  if (data.stop_reason === 'max_tokens') throw new Error('AI reply was cut off (order too long). Try splitting the order.')
+
+  // Normal path: the tool call
+  const toolBlock = (data.content || []).find(b => b.type === 'tool_use' && b.name === 'record_order_items')
+  if (toolBlock && Array.isArray(toolBlock.input?.items)) return toolBlock.input.items
+
+  // Fallback: dig a list out of any text reply
   const text = replyText(data)
   if (!text) throw new Error('Empty response from AI. Please try again.')
-  let cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim()
+  const cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim()
   const arrayMatch = cleaned.match(/\[[\s\S]*\]/)
-  if (!arrayMatch) throw new Error('AI did not return a valid order list. Try again or use paste mode.')
-  return JSON.parse(arrayMatch[0])
+  if (arrayMatch) { try { return JSON.parse(arrayMatch[0]) } catch (e) {} }
+  const objMatch = cleaned.match(/\{[\s\S]*\}/)
+  if (objMatch) {
+    try {
+      const arr = Object.values(JSON.parse(objMatch[0])).find(Array.isArray)
+      if (arr) return arr
+    } catch (e) {}
+  }
+  console.error('AI raw reply:', text)
+  throw new Error('AI did not return a valid order list. AI said:\n\n' + text.slice(0, 300))
 }
 
 

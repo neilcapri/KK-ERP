@@ -73,7 +73,7 @@ const RETAIL_COLS = [
   // CAKE CUPS (4)
   { code: 'TCKCU', name: 'Truffle Cake Cup' }, { code: 'KSCKCU', name: 'Keto Strawberry Cheesecake' }, { code: 'LCKCU', name: 'Lemon Cake Cup' }, { code: 'CCKCU', name: 'Carrot Cake Cup' },
   // HOLIDAY EDITION (6)
-  { code: 'CCB', name: 'Chocolate Cinnamon Bark' }, { code: 'WSBIS', name: 'Peppermint Brownies - 2 pack' }, { code: 'COBIS', name: 'Choc Orange Biscotti' }, { code: 'SFNL', name: 'Spiced Fruit & Nut Loaf' }, { code: 'CCBS', name: 'Chocolate Coconut Bliss Squares' }, { code: 'PRMNTBG', name: 'Peppermint Brownie Ganache Pouch' },
+  { code: 'CCB', name: 'Chocolate Cinnamon Bark' }, { code: 'WSBIS', name: 'Winter Spiced Biscotti' }, { code: 'COBIS', name: 'Choc Orange Biscotti' }, { code: 'SFNL', name: 'Spiced Fruit & Nut Loaf' }, { code: 'CCBS', name: 'Chocolate Coconut Bliss Squares' }, { code: 'PRMNTBG', name: 'Peppermint Brownie 2pk' },
   // 2-PACKS (3) — ordinary retail packs, just pulled from an existing bar's
   // freezer stock and bagged 2 at a time instead of having their own bake/pack
   // run (see STOCK_ALIAS below)
@@ -1132,7 +1132,8 @@ async function readOrderWithAI(content, products, customerName = '', isImage = f
     + '- pistachio 2 pack / pistachio 2-pack = VPB2P (regular pack, not bulk)\n'
     + "- no'tella fudge 2 pack / notella 2 pack = PNF2P (regular pack, not bulk)\n"
     + '- pecan pie 2 pack / pecan 2 pack = VPCAN2P (regular pack, not bulk)\n'
-    + '- peppermint brownie ganache / peppermint ganache pouch = PRMNTBG (NOT WSBIS — WSBIS is a different holiday item, "Peppermint Brownies - 2 pack")\n'
+    + '- peppermint brownie / peppermint brownie 2pk / peppermint brownie ganache / peppermint ganache pouch = PRMNTBG (NOT WSBIS)\n'
+    + '- winter spiced biscotti / spiced biscotti = WSBIS\n'
     + '- KSCO = KSCo (same product, always use KSCo)\n'
     + '- collagen cookie = KCCo (KCOC)\n'
     + '- banana bread / banana loaf = PVBB\n'

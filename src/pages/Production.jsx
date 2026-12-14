@@ -16,7 +16,7 @@ import { SLAB_WEIGHT_G } from '../lib/wipCosting'
 // resolve to the real tracked stock. Single shared copy — see
 // lib/rawMaterialAlias.js — so Production and Costing never drift apart.
 import { resolveRMName } from '../lib/rawMaterialAlias'
-import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, loadProductConfig } from '../lib/productConfig'
+import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, BATCH_YIELD, loadProductConfig } from '../lib/productConfig'
 
 // Tray / log / cake yields and pack sizes now live in the products table (units_per_pack,
 // tray_yield, log_yield, cake_yield) — see lib/productConfig.js. Edit them there, not here.
@@ -246,6 +246,7 @@ export default function Production() {
 
   function calcOutput(code, inputType, qty) {
     const q = parseFloat(qty) || 0
+    if (inputType === 'batches' && BATCH_YIELD[code]) return Math.round(q * BATCH_YIELD[code])
     if (inputType === 'trays' && TRAY_YIELD[code]) return Math.round(q * TRAY_YIELD[code])
     if (inputType === 'logs' && LOG_YIELD[code]) return Math.round(q * LOG_YIELD[code])
     if (inputType === 'logs') return Math.round(q * 10)
@@ -495,6 +496,17 @@ export default function Production() {
     }
   }
 
+  // Recalculate output with the NEW type — the old onChange re-used the
+  // previous inputType from state, so switching type kept the old output.
+  async function handleInputTypeChange(inputType) {
+    setForm(f => ({ ...f, inputType }))
+    if (form.code && form.inputQty) {
+      const out = calcOutput(form.code, inputType, form.inputQty)
+      setForm(f => ({ ...f, outputUnits: String(out) }))
+      if (out > 0) setRmWarnings(await checkRM(form.code, out))
+    }
+  }
+
   async function handleQtyChange(qty) {
     setForm(f => ({ ...f, inputQty: qty }))
     if (form.code) {
@@ -528,10 +540,18 @@ export default function Production() {
     }
   }
 
+  // Products made by the mixer batch (BATCH_YIELD) default to 'batches';
+  // switching away from one drops back to trays.
+  function defaultInputType(code, current) {
+    if (BATCH_YIELD[code]) return 'batches'
+    return current === 'batches' ? 'trays' : current
+  }
+
   async function handleSchedProductChange(code) {
-    setSchedForm(f => ({ ...f, product_code: code }))
+    const input_type = defaultInputType(code, schedForm.input_type)
+    setSchedForm(f => ({ ...f, product_code: code, input_type }))
     if (code && schedForm.planned_input) {
-      const out = calcOutput(code, schedForm.input_type, schedForm.planned_input)
+      const out = calcOutput(code, input_type, schedForm.planned_input)
       const warns = await checkRM(code, out)
       setScheduleRMWarnings(warns)
     }
@@ -549,9 +569,10 @@ export default function Production() {
   }
 
   async function handleEditProductChange(code) {
-    setEditForm(f => ({ ...f, product_code: code }))
+    const input_type = defaultInputType(code, editForm.input_type)
+    setEditForm(f => ({ ...f, product_code: code, input_type }))
     if (code && editForm.planned_input) {
-      const out = calcOutput(code, editForm.input_type, editForm.planned_input)
+      const out = calcOutput(code, input_type, editForm.planned_input)
       const warns = await checkRM(code, out)
       setEditRMWarnings(warns)
     }
@@ -843,7 +864,12 @@ export default function Production() {
   }
 
   function startFromSchedule(s) {
-    setForm({ date: new Date().toISOString().split('T')[0], code: s.product_code, inputType: s.input_type || 'trays', inputQty: String(s.planned_input), outputUnits: String(s.planned_output || calcOutput(s.product_code, s.input_type, s.planned_input)), rejectedUnits: '', rejectionReason: '', notes: s.notes || '' })
+    const plannedOut = s.planned_output || calcOutput(s.product_code, s.input_type, s.planned_input)
+    // 'batches' is a schedule-only input type — the actual run is logged at
+    // its real input, so a batch-scheduled run opens with the product picked
+    // and input/output left blank for the kitchen to fill in.
+    const byBatch = s.input_type === 'batches'
+    setForm({ date: new Date().toISOString().split('T')[0], code: s.product_code, inputType: byBatch ? 'units' : (s.input_type || 'trays'), inputQty: byBatch ? '' : String(s.planned_input), outputUnits: byBatch ? '' : String(plannedOut), rejectedUnits: '', rejectionReason: '', notes: s.notes || '' })
     setView('log')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
@@ -990,7 +1016,7 @@ export default function Production() {
                 <div className="field-row">
                   <div className="field" style={{margin:0}}>
                     <label>Input Type</label>
-                    <select style={selectStyle} value={form.inputType} onChange={e => { setForm(f=>({...f,inputType:e.target.value})); handleQtyChange(form.inputQty) }}>
+                    <select style={selectStyle} value={form.inputType} onChange={e => handleInputTypeChange(e.target.value)}>
                       <option value="units">Units</option>
                       <option value="grams">Grams (g)</option>
                       <option value="trays">Trays</option>
@@ -1069,6 +1095,19 @@ export default function Production() {
                   <thead><tr><th>Code</th><th>Product</th><th>Units/Tray</th></tr></thead>
                   <tbody>
                     {Object.entries(TRAY_YIELD).map(([code, y]) => (
+                      <tr key={code}>
+                        <td><span className="code-tag">{code}</span></td>
+                        <td style={{fontSize:11}}>{products.find(p=>p.code===code)?.name||code}</td>
+                        <td style={{fontWeight:500,color:'var(--green)'}}>{y}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div style={{ fontSize:10, letterSpacing:'1.5px', textTransform:'uppercase', color:'var(--ink3)', fontFamily:'var(--display)', margin:'14px 0 6px' }}>Batch Yields</div>
+                <table>
+                  <thead><tr><th>Code</th><th>Product</th><th>Units/Batch</th></tr></thead>
+                  <tbody>
+                    {Object.entries(BATCH_YIELD).map(([code, y]) => (
                       <tr key={code}>
                         <td><span className="code-tag">{code}</span></td>
                         <td style={{fontSize:11}}>{products.find(p=>p.code===code)?.name||code}</td>
@@ -1449,6 +1488,7 @@ export default function Production() {
                 <label>Input Type</label>
                 <select style={selectStyle} value={schedForm.input_type} onChange={e => setSchedForm(f=>({...f,input_type:e.target.value}))}>
                   <option value="trays">Trays</option>
+                  <option value="batches">Batches (PBB/PCC 140 · KSCD 230)</option>
                   <option value="units">Units</option>
                   <option value="grams">Grams (g)</option>
                   <option value="loaves">Loaves</option>
@@ -1506,6 +1546,7 @@ export default function Production() {
                 <label>Input Type</label>
                 <select style={selectStyle} value={editForm.input_type} onChange={e => setEditForm(f=>({...f,input_type:e.target.value}))}>
                   <option value="trays">Trays</option>
+                  <option value="batches">Batches (PBB/PCC 140 · KSCD 230)</option>
                   <option value="units">Units</option>
                   <option value="grams">Grams (g)</option>
                   <option value="loaves">Loaves</option>

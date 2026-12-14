@@ -214,6 +214,9 @@ export default function Production() {
   const [historySearchResults, setHistorySearchResults] = useState(null)
   const [historySearchLoading, setHistorySearchLoading] = useState(false)
   const [cakeConfig, setCakeConfig] = useState(DEFAULT_CAKE_CONFIG)
+  // Running-balance RM/WIP projection across the whole open schedule —
+  // { byId: { [scheduleId]: warns[] }, summary: [...] } — see projectSchedule().
+  const [schedProjection, setSchedProjection] = useState(null)
 
   const [form, setForm] = useState({
     date: new Date().toISOString().split('T')[0],
@@ -252,6 +255,121 @@ export default function Production() {
     // ganache, jam, etc.) tracked by weight rather than by piece count.
     if (inputType === 'grams') return Math.round(q)
     return Math.round(q)
+  }
+
+  // Re-project whenever the schedule changes (add/edit/delete/status) or the
+  // Schedule tab is opened, so balances always reflect current stock.
+  useEffect(() => { if (view === 'schedule') projectSchedule() }, [schedule, view])
+
+  // ── Schedule RM projection (running balance) ──────────────────
+  // Walks every open (planned / in_progress) scheduled batch in date order and
+  // deducts its BOM from a running balance — so a later batch sees what earlier
+  // batches will already have used, instead of each row being checked against
+  // today's full stock in isolation.
+  // Mirrors saveProduction exactly: one BOM level only (a WIP line consumes WIP
+  // units, a raw line consumes raw_materials.stock), slab codes scaled by
+  // SLAB_WEIGHT_G, and a scheduled WIP batch ADDS its output to that WIP's
+  // balance for anything scheduled after it. Completed batches are already in
+  // stock, cancelled ones never happen — both are skipped.
+  async function projectSchedule() {
+    const { data: sched } = await supabase.from('production_schedule').select('*')
+      .in('status', ['planned', 'in_progress']).order('scheduled_date')
+    const open = sched || []
+    if (!open.length) { setSchedProjection({ byId: {}, summary: [] }); return }
+    const codes = [...new Set(open.map(s => s.product_code))]
+    const [{ data: bomRows }, { data: wipProds }, { data: rms }] = await Promise.all([
+      supabase.from('bom').select('product_code,rm_name,qty_per_unit,component_type,wip_code,unit').in('product_code', codes),
+      supabase.from('products').select('code,name,units').eq('category', 'WIP'),
+      supabase.from('raw_materials').select('name,stock,unit'),
+    ])
+    const wipMap = {}
+    ;(wipProds || []).forEach(w => { wipMap[w.code.toLowerCase()] = w })
+    const bomBy = {}
+    ;(bomRows || []).forEach(b => { (bomBy[b.product_code] = bomBy[b.product_code] || []).push(b) })
+
+    // Same date: WIP batches first, so a WIP made that day is available to
+    // the products that use it. Otherwise keep the schedule's own order.
+    const ordered = open.map((s, i) => ({ s, i })).sort((a, b) =>
+      a.s.scheduled_date.localeCompare(b.s.scheduled_date) ||
+      ((wipMap[a.s.product_code.toLowerCase()] ? 0 : 1) - (wipMap[b.s.product_code.toLowerCase()] ? 0 : 1)) ||
+      a.i - b.i
+    ).map(x => x.s)
+
+    // Balance ledger, keyed 'rm:<name>' / 'wip:<code>'
+    const ledger = {}
+    function entry(key, label, start, unit, isWip, dec) {
+      if (!ledger[key]) ledger[key] = { label, start, bal: start, min: start, unit, isWip, dec, firstShort: null, need: 0, unitUnset: unit == null }
+      else if (ledger[key].unitUnset && unit != null) Object.assign(ledger[key], { unit, dec, unitUnset: false })
+      return ledger[key]
+    }
+    function consume(e, need, s) {
+      const before = e.bal
+      e.bal -= need
+      e.need += need
+      if (e.bal < e.min) e.min = e.bal
+      if (e.bal < -1e-9 && !e.firstShort) e.firstShort = { date: s.scheduled_date, code: s.product_code }
+      if (e.bal < -1e-9) {
+        const fmt = v => v.toFixed(e.dec) + e.unit
+        return {
+          rm: e.label + (e.isWip ? ' [WIP]' : ' [RM]'), isWip: e.isWip,
+          needed: fmt(need), have: fmt(Math.max(0, before)),
+          short: shortBy(need, Math.max(0, before), e.dec, e.unit),
+          stockToday: Math.abs(before - e.start) > 1e-9 ? fmt(e.start) : null,
+        }
+      }
+      return null
+    }
+
+    const byId = {}
+    for (const s of ordered) {
+      const warns = []
+      const out = parseFloat(s.planned_output) || calcOutput(s.product_code, s.input_type, s.planned_input)
+      if (s.product_code === CUSTOM_CAKE_CODE) {
+        warns.push({ info: 'Custom cake — WIP checked at Run (depends on cake config)' })
+      } else {
+        const rmMultiplier = SLAB_WEIGHT_G[s.product_code] ? out * SLAB_WEIGHT_G[s.product_code] : out
+        for (const item of (bomBy[s.product_code] || [])) {
+          if (!item.rm_name) continue
+          const wipProduct = wipMap[item.rm_name.toLowerCase()]
+          const wipCode = item.component_type === 'wip' ? item.wip_code : (wipProduct ? wipProduct.code : null)
+          const need = (parseFloat(item.qty_per_unit) || 0) * rmMultiplier
+          if (wipCode) {
+            const wip = wipProduct || (wipProds || []).find(w => w.code === wipCode)
+            if (!wip) continue
+            const ea = item.unit === 'ea'
+            const e = entry('wip:' + wip.code, wip.name || wip.code, parseFloat(wip.units) || 0, ea ? ' ea' : 'g', true, ea ? 2 : 0)
+            const w = consume(e, need, s)
+            if (w) warns.push(w)
+          } else {
+            const rm = findRM(rms, item.rm_name)
+            if (!rm) { warns.push({ rm: item.rm_name + ' [RM]', needed: need.toFixed(3) + ' ' + (item.unit || ''), have: 'no match in Raw Materials', isWip: false }); continue }
+            const qty = convertBomQty(need, item.unit, rm.unit)
+            if (qty == null) { warns.push({ rm: item.rm_name + ' [RM]', needed: need + ' ' + (item.unit || '?'), have: (rm.stock ?? 0) + ' ' + (rm.unit || '?') + ' — units mismatch', isWip: false }); continue }
+            const e = entry('rm:' + rm.name, rm.name, parseFloat(rm.stock) || 0, ' ' + (rm.unit || ''), false, 3)
+            const w = consume(e, qty, s)
+            if (w) warns.push(w)
+          }
+        }
+      }
+      // A scheduled WIP batch tops up that WIP for later batches.
+      const selfWip = wipMap[s.product_code.toLowerCase()]
+      if (selfWip) {
+        // Unit label is filled in by whichever later batch consumes it.
+        const e = entry('wip:' + selfWip.code, selfWip.name || selfWip.code, parseFloat(selfWip.units) || 0, null, true, 0)
+        e.bal += out
+      }
+      byId[s.id] = warns
+    }
+
+    const summary = Object.values(ledger).filter(e => e.firstShort).map(e => ({
+      label: e.label + (e.isWip ? ' [WIP]' : ''),
+      stock: e.start.toFixed(e.dec) + e.unit,
+      need: e.need.toFixed(e.dec) + e.unit,
+      short: (-e.min).toFixed(e.dec) + e.unit,
+      date: e.firstShort.date, code: e.firstShort.code,
+    })).sort((a, b) => a.date.localeCompare(b.date) || a.label.localeCompare(b.label))
+
+    setSchedProjection({ byId, summary })
   }
 
   async function searchProductHistory(code) {
@@ -1093,6 +1211,29 @@ export default function Production() {
                 <button className="btn btn-secondary btn-sm" onClick={() => setShowScheduleModal(true)}>+ Add</button>
               </div>
             </div>
+            {schedProjection?.summary?.length > 0 && (
+              <div style={{ marginBottom: 20, padding: '12px 14px', border: '1px solid var(--red)', borderRadius: 6, background: 'rgba(200,60,60,0.05)' }}>
+                <div style={{ fontFamily: 'var(--display)', fontSize: 13, letterSpacing: 1, color: 'var(--red)', marginBottom: 8 }}>
+                  ⚠️ SHORTFALLS ACROSS OPEN SCHEDULE
+                </div>
+                <table style={{ fontSize: 12 }}>
+                  <thead>
+                    <tr><th>Material</th><th>In stock</th><th>Scheduled need</th><th>Runs short on</th><th>Total short</th></tr>
+                  </thead>
+                  <tbody>
+                    {schedProjection.summary.map(r => (
+                      <tr key={r.label}>
+                        <td>{r.label}</td>
+                        <td>{r.stock}</td>
+                        <td>{r.need}</td>
+                        <td>{new Date(r.date + 'T12:00:00').toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric' })} <span className="code-tag">{r.code}</span></td>
+                        <td style={{ color: 'var(--red)', fontWeight: 600 }}>{r.short}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
             {schedule.length === 0 ? (
               <div style={{ textAlign: 'center', padding: 32, color: 'var(--ink3)' }}>No scheduled production. Click "+ Schedule" to add.</div>
             ) : (() => {
@@ -1116,7 +1257,8 @@ export default function Production() {
                           </thead>
                           <tbody>
                             {rows.map(s => (
-                              <ScheduleRow key={s.id} s={s} allSchedule={schedule} statusColors={statusColors}
+                              <ScheduleRow key={s.id} s={s} statusColors={statusColors}
+                                rmStatus={schedProjection === null ? null : (s.status === 'planned' || s.status === 'in_progress') ? (schedProjection.byId[s.id] || []) : 'na'}
                                 onStatusChange={updateScheduleStatus} onDelete={deleteSchedule}
                                 onEdit={openEditModal} calcOutput={calcOutput} onStart={startFromSchedule} />
                             ))}
@@ -1434,49 +1576,20 @@ function shortBy(needed, have, decimals, unitLabel) {
   return gap > 0 ? gap.toFixed(decimals) + unitLabel : null
 }
 
-function ScheduleRow({ s, allSchedule, statusColors, onStatusChange, onDelete, onEdit, calcOutput, onStart }) {
+function ScheduleRow({ s, rmStatus, statusColors, onStatusChange, onDelete, onEdit, calcOutput, onStart }) {
   const { isAdmin } = useAuth()
-  const [rmStatus, setRMStatus] = useState(null)
   const [batchValue, setBatchValue] = useState(null)
 
+  // RM status now comes from the parent's running-balance projection
+  // (projectSchedule) — this row only looks up its own batch value.
   useEffect(() => {
     async function check() {
       const out = s.planned_output || calcOutput(s.product_code, s.input_type, s.planned_input)
       const { data: p } = await supabase.from('products').select('price_per_pack,production_value').eq('code', s.product_code).single()
       if (p) { const pv = p.production_value != null ? parseFloat(p.production_value) : (parseFloat(p.price_per_pack) || 0); setBatchValue(sellableQty(s.product_code, out) * pv) } else setBatchValue(0)
-      const { data: bom } = await supabase.from('bom').select('rm_name,qty_per_unit,component_type,wip_code,unit').eq('product_code', s.product_code)
-      if (!bom?.length) { setRMStatus([]); return }
-      const { data: wipProds } = await supabase.from('products').select('code,name,units').eq('category', 'WIP')
-      const wipMap = {}
-      ;(wipProds || []).forEach(w => { wipMap[w.code.toLowerCase()] = w })
-      const warns = []
-      for (const item of bom) {
-        if (!item.rm_name) continue
-        const wipProduct = wipMap[item.rm_name.toLowerCase()]
-        const wipCode = item.component_type === 'wip' ? item.wip_code : (wipProduct ? wipProduct.code : null)
-        if (wipCode) {
-          const wip = wipProduct || (wipProds || []).find(w => w.code === wipCode)
-          if (wip) {
-            const needed = item.qty_per_unit * out
-            if ((wip.units || 0) < needed) warns.push({ rm: (wip.name || wipCode) + ' [WIP]', needed: needed.toFixed(item.unit === 'ea' ? 2 : 0) + (item.unit === 'ea' ? ' ea' : 'g'), have: (wip.units || 0).toFixed(item.unit === 'ea' ? 2 : 0) + (item.unit === 'ea' ? ' ea' : 'g'), short: shortBy(needed, wip.units, item.unit === 'ea' ? 2 : 0, item.unit === 'ea' ? ' ea' : 'g'), isWip: true })
-          }
-        }
-      }
-      const rmItems = bom.filter(b => b.rm_name && !wipMap[b.rm_name.toLowerCase()] && b.component_type !== 'wip')
-      if (rmItems.length) {
-        const { data: stocks } = await supabase.from('raw_materials').select('name,stock,unit')
-        for (const item of rmItems) {
-          const rm = findRM(stocks, item.rm_name)
-          if (!rm) { warns.push({ rm: item.rm_name + ' [RM]', needed: (item.qty_per_unit * out).toFixed(3) + ' ' + (item.unit || ''), have: 'no match in Raw Materials', isWip: false }); continue }
-          const neededInRMUnit = convertBomQty(item.qty_per_unit * out, item.unit, rm.unit)
-          if (neededInRMUnit == null) warns.push({ rm: item.rm_name + ' [RM]', needed: (item.qty_per_unit * out) + ' ' + (item.unit || '?'), have: (rm.stock ?? 0) + ' ' + (rm.unit || '?') + ' — units mismatch', isWip: false })
-          else if (rm.stock < neededInRMUnit) warns.push({ rm: item.rm_name + ' [RM]', needed: neededInRMUnit.toFixed(3) + ' ' + (rm.unit || ''), have: (rm.stock || 0).toFixed(3) + ' ' + (rm.unit || ''), short: shortBy(neededInRMUnit, rm.stock, 3, ' ' + (rm.unit || '')), isWip: false })
-        }
-      }
-      setRMStatus(warns)
     }
     check()
-  }, [s.id])
+  }, [s.id, s.planned_output, s.product_code])
 
   return (
     <tr>
@@ -1488,10 +1601,13 @@ function ScheduleRow({ s, allSchedule, statusColors, onStatusChange, onDelete, o
       </td>}
       <td>
         {rmStatus === null ? <span style={{fontSize:11,color:'var(--ink3)'}}>...</span>
+          : rmStatus === 'na' ? <span style={{fontSize:11,color:'var(--ink3)'}}>—</span>
           : rmStatus.length === 0 ? <span style={{fontSize:11,color:'var(--green)'}}>✅ All OK</span>
-          : rmStatus.map((w,i) => (
+          : rmStatus.map((w,i) => w.info ? (
+            <div key={i} style={{fontSize:10,color:'var(--ink3)',lineHeight:1.6}}>ℹ️ {w.info}</div>
+          ) : (
             <div key={i} style={{fontSize:10,color:'var(--red)',lineHeight:1.6}}>
-              ⚠️ {w.rm}: need {w.needed}, have {w.have}{w.short && <strong>, short {w.short}</strong>}
+              ⚠️ {w.rm}: need {w.needed}, have {w.have}{w.stockToday && <span style={{color:'var(--ink3)'}}> (after earlier batches; {w.stockToday} today)</span>}{w.short && <strong>, short {w.short}</strong>}
             </div>
           ))
         }

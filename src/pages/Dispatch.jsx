@@ -36,7 +36,10 @@ import { BULK_CODES } from './Orders'
 function resolveStockTarget(code, unitsDispatched) {
   const alias = STOCK_ALIAS[code]
   if (!alias) return { code, units: unitsDispatched }
-  return { code: alias.base, units: unitsDispatched / alias.unitsPerBase }
+  // Stock is kept to 2 decimals (products.units / freezer_units are
+  // numeric(12,2)), so 50 slices / 3 = 16.67 loaves is stored exactly.
+  // Delete/edit restore through this same function, so they stay symmetric.
+  return { code: alias.base, units: Math.round((unitsDispatched / alias.unitsPerBase) * 100) / 100 }
 }
 
 // Deducts a dispatched (non-pack) quantity from freezer stock, resolving
@@ -55,8 +58,8 @@ async function deductFromFreezerAliased(code, unitsDispatched) {
   // back to total units (which includes packed stock).
   const freezer = parseFloat(prod.freezer_units ?? prod.units ?? 0) || 0
   const packed = parseFloat(prod.packed_units) || 0
-  const newFreezer = Math.max(0, freezer - target.units)
-  const newTotal = newFreezer + packed * ps
+  const newFreezer = Math.max(0, Math.round((freezer - target.units) * 100) / 100)
+  const newTotal = Math.round((newFreezer + packed * ps) * 100) / 100
   const { error } = await supabase.from('products').update({ units: Math.max(0, newTotal), freezer_units: newFreezer }).eq('code', target.code)
   if (error) return `${code}: stock NOT deducted from ${target.code} (${error.message})`
   return null
@@ -68,8 +71,9 @@ async function restoreToFreezerAliased(code, unitsDispatched) {
   const target = resolveStockTarget(code, unitsDispatched)
   const { data: prod, error: readErr } = await supabase.from('products').select('units,freezer_units,packed_units').eq('code', target.code).single()
   if (readErr || !prod) return `${code}: stock NOT restored — product ${target.code} not found${readErr ? ' (' + readErr.message + ')' : ''}`
-  const newFreezer = (parseFloat(prod.freezer_units) || 0) + target.units
-  const { error } = await supabase.from('products').update({ units: (parseFloat(prod.units) || 0) + target.units, freezer_units: newFreezer }).eq('code', target.code)
+  const newFreezer = Math.round(((parseFloat(prod.freezer_units) || 0) + target.units) * 100) / 100
+  const newUnits = Math.round(((parseFloat(prod.units) || 0) + target.units) * 100) / 100
+  const { error } = await supabase.from('products').update({ units: newUnits, freezer_units: newFreezer }).eq('code', target.code)
   if (error) return `${code}: stock NOT restored to ${target.code} (${error.message})`
   return null
 }

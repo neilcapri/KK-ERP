@@ -49,17 +49,17 @@ function itemToPacks(item) {
 }
 
 const RETAIL_COLS = [
-  // MUFFINS (3)
-  { code: 'PBB', name: 'Protein Blueberry Muffins' }, { code: 'PCC', name: 'Protein Choco Muffins' }, { code: 'KLR', name: 'Keto Lemon Raspberry Muffins' },
+  // MUFFINS (2)
+  { code: 'PBB', name: 'Protein Blueberry Muffins' }, { code: 'PCC', name: 'Protein Choco Muffins' },
   // NATURES PRIVATE LABEL (4)
   { code: 'NALCO-S', name: 'Natures Almond Cookie Single' }, { code: 'NALCO-D', name: 'Natures Almond Cookie Double' },
   { code: 'NALCOB', name: "Nature's Almond Coconut Bites" }, { code: 'NBFB', name: "Nature's Breakfast Bites" },
   // WHOLE CAKES (3)
   { code: 'TRFC', name: 'Truffle Cake - 6 Inch' }, { code: 'KLRCKE', name: 'KLR Cake - 6 Inch' }, { code: 'KCCKE', name: 'KCC Cake - 6 Inch' },
-  // BREAD & LOAVES (4)
-  { code: 'PVFB', name: 'Focaccia' }, { code: 'PVBB', name: 'Banana Bread' }, { code: 'KPL', name: 'Pumpkin Loaf' }, { code: 'GBL', name: 'Ginger Loaf' },
-  // DOUGHNUTS (3)
-  { code: 'KSCD', name: 'Keto Cinnamon Donuts' }, { code: 'VPBD', name: 'Vegan PB Donuts' }, { code: 'KHD', name: 'Keto Hazelnut Donuts' },
+  // BREAD & LOAVES (5)
+  { code: 'PVFB', name: 'Focaccia' }, { code: 'PVBB', name: 'Banana Bread' }, { code: 'KPL', name: 'Pumpkin Loaf' }, { code: 'GBL', name: 'Ginger Loaf' }, { code: 'BAGL', name: 'Paleo Bagels' },
+  // DOUGHNUTS (2)
+  { code: 'KSCD', name: 'Keto Cinnamon Donuts' }, { code: 'VPBD', name: 'Vegan PB Donuts' },
   // CAKE SLICES (4)
   { code: 'PCrt', name: 'Carrot Cake' }, { code: 'VSCS', name: 'Vanilla Strawberry Cake Slice' }, { code: 'TRFCS', name: 'Truffle Cake Slice' }, { code: 'HRCS', name: 'Hazelnut Royale Cake Slice' },
   // COOKIES - PALEO (4)
@@ -80,17 +80,20 @@ const RETAIL_COLS = [
   { code: 'VPB2P', name: 'Pistachio 2 Pack' }, { code: 'PNF2P', name: "No'tella Fudge 2 Pack" }, { code: 'VPCAN2P', name: 'Pecan Pie 2 Pack' },
 ]
 
-// Retail Packs column widths from the KK Order Sheet Formatting Reference
+// Retail Packs column widths (Excel width units), set from Neil's pixel widths as
+// Mac Excel shows them: width = px / 6. B, C, H, K, L were not specified and keep
+// their earlier values.
 const RETAIL_REF_WIDTHS = {
-  PBB: 17.67, PCC: 16.50, 'NALCO-S': 17.33, 'NALCO-D': 15.00, NALCOB: 14.67, NBFB: 13.17,
-  TRFC: 19.17, KLRCKE: 15.83, KCCKE: 13.50, PVFB: 16.17, PVBB: 14.67, KPL: 13.33, GBL: 11.33,
-  KSCD: 15.50, VPBD: 14.83, PCrt: 15.33, VSCS: 17.00, TRFCS: 14.83, HRCS: 15.33,
-  POS: 19.00, PGCo: 13.67, PVHC: 16.00, HPCo: 14.33, KCOC: 17.50, KSCo: 16.67, KAB: 14.50,
-  KWAL: 17.83, KABIS: 13.67, PVBRG: 14.33, PVBR: 14.83, VPCAN: 13.50, PNF: 15.33, VPB: 13.00,
-  TMC: 13.00, PRMC: 14.50, CMC: 13.00, LMC: 14.33, TCKCU: 15.17, KSCKCU: 17.83, LCKCU: 16.50,
-  CCKCU: 13.00, CCB: 17.33, WSBIS: 18.17, COBIS: 13.00, SFNL: 13.00, CCBS: 14.83, PRMNTBG: 18.00,
-  VPB2P: 13.00, PNF2P: 13.00, VPCAN2P: 13.00,
+  PBB: 19.67, PCC: 16.50, 'NALCO-S': 19.33, 'NALCO-D': 21.00, NALCOB: 18.33, NBFB: 17.17, TRFC: 19.17,
+  KLRCKE: 17.00, KCCKE: 14.83, PVFB: 16.67, PVBB: 15.17, KPL: 16.17, GBL: 13.50, BAGL: 14.00,
+  KSCD: 19.00, VPBD: 14.83, PCrt: 15.33, VSCS: 20.00, TRFCS: 14.67, HRCS: 17.83, POS: 21.00,
+  PGCo: 15.67, PVHC: 16.00, HPCo: 17.83, KCOC: 17.50, KSCo: 26.83, KAB: 16.00, KWAL: 17.33,
+  KABIS: 15.67, PVBRG: 17.33, PVBR: 16.83, VPCAN: 17.00, PNF: 15.33, VPB: 16.83, TMC: 13.00,
+  PRMC: 20.00, CMC: 13.00, LMC: 14.33, TCKCU: 16.17, KSCKCU: 22.83, LCKCU: 16.50, CCKCU: 16.00,
+  CCB: 20.33, WSBIS: 18.17, COBIS: 15.00, SFNL: 13.00, CCBS: 19.83, PRMNTBG: 23.50, VPB2P: 18.00,
+  PNF2P: 16.00, VPCAN2P: 22.00,
 }
+
 
 const BULK_COLS = [
   // CUPCAKES
@@ -330,7 +333,7 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
   const notesColIdx = numCols - 1
   const rows = []
   const titleRow = [title]; for (let i = 1; i < numCols; i++) titleRow.push(''); rows.push(titleRow)
-  const catGroups = [[3,'MUFFINS'],[4,'NATURES PRIVATE LABEL'],[3,'WHOLE CAKES'],[4,'BREAD & LOAVES'],[3,'DOUGHNUTS'],[4,'CAKE SLICES'],[4,'COOKIES - PALEO'],[5,'COOKIES - KETO'],[5,'BROWNIE & BARS'],[4,'MINI CAKES'],[4,'CAKE CUPS'],[5,'HOLIDAY EDITION']]
+  const catGroups = [[2,'MUFFINS'],[4,'NATURES PRIVATE LABEL'],[3,'WHOLE CAKES'],[5,'BREAD & LOAVES'],[2,'DOUGHNUTS'],[4,'CAKE SLICES'],[4,'COOKIES - PALEO'],[5,'COOKIES - KETO'],[5,'BROWNIE & BARS'],[4,'MINI CAKES'],[4,'CAKE CUPS'],[6,'HOLIDAY EDITION'],[3,'2-PACKS']]
   const catRow = ['']
   for (const [count, label] of catGroups) { catRow.push(label); for (let i = 1; i < count; i++) catRow.push('') }
   if (includePricing) catRow.push('')
@@ -344,7 +347,7 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
   const merges = [{ s: { r: 0, c: 0 }, e: { r: 0, c: numCols - 1 } }]
   let catColIdx = 1
   for (const [count] of catGroups) { if (count > 1) merges.push({ s: { r: 1, c: catColIdx }, e: { r: 1, c: catColIdx + count - 1 } }); catColIdx += count }
-  const CAT_COLORS = ['4472C4','92D050','FF0000','FF9300','7030A0','DB99F0','375623','70AD47','A0522D','FF6600','4472C4','C00000']
+  const CAT_COLORS = ['4472C4','92D050','FF0000','FF9300','7030A0','DB99F0','375623','70AD47','A0522D','FF6600','4472C4','C00000','E79B81']
   const catColorByCol = {}
   let ccIdx = 1
   catGroups.forEach(([count], gi) => { for (let k = 0; k < count; k++) catColorByCol[ccIdx + k] = CAT_COLORS[gi % CAT_COLORS.length]; ccIdx += count })
@@ -447,15 +450,14 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
   rows.push(traysRow)
   XLSX.utils.sheet_add_aoa(ws, rows, { origin: 'A1' }); ws['!merges'] = merges
   // Column widths per KK Order Sheet Formatting Reference (exact Excel widths).
-  // Products not in the reference (KLR, KHD) and the Notes column keep their previous widths.
   const colWidths = [{ width: 70.83 }]
   const perColWidths = [29,28,27,24,29,13,13,33,28,27,24,25,28,25,25,29,13,28,25,32,28,32,33,32,33,38,25,26,27,22,25,22,27,28,13,13,13,13,34,28,13,28,13,28,13,13,13,13]
   for (let i = 0; i < RETAIL_COLS.length; i++) {
     const ref = RETAIL_REF_WIDTHS[RETAIL_COLS[i].code]
     colWidths.push(ref ? { width: ref } : { wch: perColWidths[i] || 13 })
   }
-  if (includePricing) colWidths.push({ width: 14 })
-  colWidths.push({ wch: 32 })
+  if (includePricing) colWidths.push({ width: 14.00 }) // BA — Order Value, 84 px
+  colWidths.push({ width: 33.33 }) // BB — Notes, 200 px
   ws['!cols'] = colWidths; ws['!rows'] = [{ hpt: 32 }, { hpt: 70 }, { hpt: 177 }]
   for (let i = 3; i < rows.length; i++) { if (!ws['!rows'][i]) ws['!rows'][i] = {}; ws['!rows'][i].hpt = 61 }
   // Slightly smaller for the summary rows at bottom
@@ -472,7 +474,22 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
   for (let c = 0; c < numCols; c++) setFont(XLSX.utils.encode_cell({ r: 2, c }), 24, true)
   for (let r = 3; r < rows.length; r++) {
     setFont(XLSX.utils.encode_cell({ r, c: 0 }), 24)
+    // Day TOTAL rows — product quantities at 30, same as the order rows
+    if (totalRowIdxs.has(r)) {
+      for (let c = 1; c <= RETAIL_COLS.length; c++) {
+        const addr = XLSX.utils.encode_cell({ r, c })
+        if (ws[addr] && ws[addr].v) setFont(addr, 30)
+      }
+      continue
+    }
     if (!storeRowIdxs.has(r)) continue
+    // Wrap long store names in column A and grow the row to fit (~28 chars per line at 24pt)
+    const nameCell = ws[XLSX.utils.encode_cell({ r, c: 0 })]
+    if (nameCell && nameCell.s) {
+      nameCell.s = { ...nameCell.s, alignment: { ...(nameCell.s.alignment || {}), wrapText: true, vertical: 'center' } }
+      const lines = Math.max(1, Math.ceil(String(nameCell.v || '').length / 28))
+      ws['!rows'][r] = { hpt: Math.max(61, lines * 31 + 8) }
+    }
     for (let c = 1; c <= RETAIL_COLS.length; c++) {
       if (c === orderValueColIdx || c === notesColIdx) continue
       const addr = XLSX.utils.encode_cell({ r, c })
@@ -893,7 +910,7 @@ async function printPackingListHTML(ordersInput) {
 // Mirrors buildRetailSheet / buildBulkSheet above, but renders HTML tables
 // in a new tab instead of writing an .xlsx file.
 function buildRetailHTML(orders, includePricing, weekLabel) {
-  const catGroups = [[3,'MUFFINS'],[4,'NATURES PRIVATE LABEL'],[3,'WHOLE CAKES'],[4,'BREAD & LOAVES'],[3,'DOUGHNUTS'],[4,'CAKE SLICES'],[4,'COOKIES - PALEO'],[5,'COOKIES - KETO'],[5,'BROWNIE & BARS'],[4,'MINI CAKES'],[4,'CAKE CUPS'],[5,'HOLIDAY EDITION']]
+  const catGroups = [[2,'MUFFINS'],[4,'NATURES PRIVATE LABEL'],[3,'WHOLE CAKES'],[5,'BREAD & LOAVES'],[2,'DOUGHNUTS'],[4,'CAKE SLICES'],[4,'COOKIES - PALEO'],[5,'COOKIES - KETO'],[5,'BROWNIE & BARS'],[4,'MINI CAKES'],[4,'CAKE CUPS'],[6,'HOLIDAY EDITION'],[3,'2-PACKS']]
   const catCells = catGroups.map(([count, label]) => '<th colspan="' + count + '" class="cat">' + escapeHtmlPL(label) + '</th>').join('')
   let colCells = RETAIL_COLS.map(c => '<th>' + escapeHtmlPL(c.name) + '<br><span class="code">(' + escapeHtmlPL(c.code) + ')</span></th>').join('')
   if (includePricing) colCells += '<th>ORDER VALUE ($)</th>'

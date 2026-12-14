@@ -2,11 +2,11 @@
 // and "made from another product's stock" links.
 //
 // The values live in the `products` table:
-//   units_per_pack, tray_yield, log_yield, cake_yield, stock_base_code, stock_units_per_base
+//   units_per_pack, tray_yield, log_yield, cake_yield, batch_yield, stock_base_code, stock_units_per_base
 // Edit them there (or via SQL) and every page picks them up — no code change needed.
 //
 // How pages use this:
-//   import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
+//   import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, BATCH_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
 //   ...inside the page's existing load function:   await loadProductConfig()
 // PACK_SIZE / TRAY_YIELD / ... are plain objects exactly like the old per-page maps, so
 // existing lookups like PACK_SIZE[code] keep working. They start out holding the built-in
@@ -33,6 +33,8 @@ const FALLBACK_TRAY_YIELD = {
 }
 const FALLBACK_LOG_YIELD = { KABIS:11, WSBIS:10, COBIS:10 }
 const FALLBACK_CAKE_YIELD = { TRFCS:8, PCrt:4 }
+// Units one full mixer batch makes — for products scheduled by the batch rather than by tray.
+const FALLBACK_BATCH_YIELD = { PBB:140, PCC:140, KSCD:230 }
 // code -> { base, unitsPerBase }: products with no stock of their own, made from `base`.
 // units = base units consumed × unitsPerBase  (e.g. PVBBSL: 3 slices per PVBB loaf;
 // VPB2P: 0.5 — each 2-pack uses 2 loose bars)
@@ -62,6 +64,7 @@ export const PACK_SIZE   = { ...FALLBACK_PACK_SIZE }
 export const TRAY_YIELD  = { ...FALLBACK_TRAY_YIELD }
 export const LOG_YIELD   = { ...FALLBACK_LOG_YIELD }
 export const CAKE_YIELD  = { ...FALLBACK_CAKE_YIELD }
+export const BATCH_YIELD = { ...FALLBACK_BATCH_YIELD }
 export const STOCK_ALIAS = JSON.parse(JSON.stringify(FALLBACK_STOCK_ALIAS))
 
 const CACHE_MS = 60 * 1000 // tabs left open all day re-read the database at most once a minute
@@ -85,6 +88,8 @@ function applyRows(rows) {
     if (log != null) LOG_YIELD[code] = log
     const cake = pos(r.cake_yield)
     if (cake != null) CAKE_YIELD[code] = cake
+    const batch = pos(r.batch_yield)
+    if (batch != null) BATCH_YIELD[code] = batch
     const per = pos(r.stock_units_per_base)
     if (r.stock_base_code && per != null) {
       STOCK_ALIAS[code] = { base: r.stock_base_code, unitsPerBase: per }
@@ -99,7 +104,7 @@ export function loadProductConfig({ force = false } = {}) {
   if (inflight) return inflight
   inflight = supabase
     .from('products')
-    .select('code, units_per_pack, tray_yield, log_yield, cake_yield, stock_base_code, stock_units_per_base')
+    .select('*') // '*' so a column that hasn't been added yet (e.g. batch_yield) can't break the whole load
     .then(({ data, error }) => {
       if (error || !data) {
         console.warn('[productConfig] using built-in fallback values:', error && error.message)
@@ -124,5 +129,6 @@ export const packSize = code => PACK_SIZE[code] || 1
 export const trayYield = code => TRAY_YIELD[code]
 export const logYield  = code => LOG_YIELD[code]
 export const cakeYield = code => CAKE_YIELD[code]
+export const batchYield = code => BATCH_YIELD[code]
 // { base, unitsPerBase } or undefined.
 export const stockAlias = code => STOCK_ALIAS[code]

@@ -771,6 +771,7 @@ export default function Inventory() {
                             {' · '}<span style={{ color: 'var(--red)' }}>−{weekSummary.dispatched} dispatched</span>
                             {weekSummary.adjCount > 0 && <>{' · '}<span style={{ color: 'var(--amber)' }}>{weekSummary.adjNet >= 0 ? '+' : ''}{weekSummary.adjNet} manual corrections</span></>}
                             {' · '}now <strong>{weekSummary.current}</strong>
+                            {(() => { const f = frozenDisplay(selectedProduct, weekSummary.current); return f.label !== 'units' ? <> units (<strong>{f.qty}</strong> {f.label})</> : null })()}
                           </div>
                           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                             <div>

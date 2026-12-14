@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
@@ -43,27 +43,35 @@ function resolveStockTarget(code, unitsDispatched) {
 // through STOCK_ALIAS first so bulk/slice codes hit the right product.
 async function deductFromFreezerAliased(code, unitsDispatched) {
   const target = resolveStockTarget(code, unitsDispatched)
-  const { data: prod } = await supabase.from('products').select('units,freezer_units,packed_units').eq('code', target.code).single()
-  if (!prod) return
+  const { data: prod, error: readErr } = await supabase.from('products').select('units,freezer_units,packed_units').eq('code', target.code).single()
+  if (readErr || !prod) return `${code}: stock NOT deducted — product ${target.code} not found${readErr ? ' (' + readErr.message + ')' : ''}`
   // Use the known PACK_SIZE constant directly instead of reverse-engineering
   // it from (units - freezer_units) / packed_units — that derivation quietly
   // returns a wrong pack size the moment those three stock fields drift out
   // of sync with each other (as happened once already with TRFCS), and there
   // is no reason to guess at a number that's already known.
   const ps = PACK_SIZE[target.code] || 1
-  const newFreezer = Math.max(0, (prod.freezer_units || prod.units || 0) - target.units)
-  const newTotal = newFreezer + ((prod.packed_units || 0) * ps)
-  await supabase.from('products').update({ units: Math.max(0, newTotal), freezer_units: newFreezer }).eq('code', target.code)
+  // `??` not `||` — a freezer count of exactly 0 is real, and must not fall
+  // back to total units (which includes packed stock).
+  const freezer = parseFloat(prod.freezer_units ?? prod.units ?? 0) || 0
+  const packed = parseFloat(prod.packed_units) || 0
+  const newFreezer = Math.max(0, freezer - target.units)
+  const newTotal = newFreezer + packed * ps
+  const { error } = await supabase.from('products').update({ units: Math.max(0, newTotal), freezer_units: newFreezer }).eq('code', target.code)
+  if (error) return `${code}: stock NOT deducted from ${target.code} (${error.message})`
+  return null
 }
 
 // Reverses a dispatched quantity back onto freezer stock (delete/edit), same
 // alias resolution as the deduction path.
 async function restoreToFreezerAliased(code, unitsDispatched) {
   const target = resolveStockTarget(code, unitsDispatched)
-  const { data: prod } = await supabase.from('products').select('units,freezer_units,packed_units').eq('code', target.code).single()
-  if (!prod) return
-  const newFreezer = (prod.freezer_units || 0) + target.units
-  await supabase.from('products').update({ units: (prod.units || 0) + target.units, freezer_units: newFreezer }).eq('code', target.code)
+  const { data: prod, error: readErr } = await supabase.from('products').select('units,freezer_units,packed_units').eq('code', target.code).single()
+  if (readErr || !prod) return `${code}: stock NOT restored — product ${target.code} not found${readErr ? ' (' + readErr.message + ')' : ''}`
+  const newFreezer = (parseFloat(prod.freezer_units) || 0) + target.units
+  const { error } = await supabase.from('products').update({ units: (parseFloat(prod.units) || 0) + target.units, freezer_units: newFreezer }).eq('code', target.code)
+  if (error) return `${code}: stock NOT restored to ${target.code} (${error.message})`
+  return null
 }
 
 // The slips are printed by the Orders page (Print Packing Slips): one box per
@@ -315,6 +323,19 @@ export default function Dispatch() {
   const [editForm, setEditForm] = useState({ date: '', customer_name: '', invoice_number: '' })
   const [editItems, setEditItems] = useState([])
   const [editSaving, setEditSaving] = useState(false)
+  // One save at a time. A double-click on "Save All" used to run two saves in
+  // parallel (Kupfert & Kim Yorkville, 2026-12-14): both read the same stock,
+  // so one deduction was lost, and deleting the duplicate then restored the
+  // other — net, stock never went down. A ref (not just state) blocks the
+  // second click even before React re-renders the disabled button.
+  const savingRef = useRef(false)
+  const [savingDispatch, setSavingDispatch] = useState(false)
+  async function runOnce(fn) {
+    if (savingRef.current) return
+    savingRef.current = true
+    setSavingDispatch(true)
+    try { await fn() } finally { savingRef.current = false; setSavingDispatch(false) }
+  }
 
   // History search: customer name or invoice #. Searches the database, not just
   // the 100 most recent dispatches loaded above, so older dispatches are found too.
@@ -614,7 +635,8 @@ export default function Dispatch() {
         if (item.type === 'pack' && packs && !isAliased) {
           await deductFromPacked(item.code, packs)
         } else {
-          await deductFromFreezerAliased(item.code, units)
+          const warn = await deductFromFreezerAliased(item.code, units)
+          if (warn) addLog('❌ ' + warn, 'err')
         }
 
         savedLines++
@@ -653,6 +675,7 @@ export default function Dispatch() {
       .select().single()
     if (err) { alert('Save error: ' + err.message); return }
 
+    const stockWarnings = []
     for (const line of manLines) {
       const units = calcUnits(line.code, line.qty, line.type)
       const packs = line.type === 'pack' ? line.qty : null
@@ -671,9 +694,11 @@ export default function Dispatch() {
       if (line.type === 'pack' && packs && !isAliased) {
         await deductFromPacked(line.code, packs)
       } else {
-        await deductFromFreezerAliased(line.code, units)
+        const warn = await deductFromFreezerAliased(line.code, units)
+        if (warn) stockWarnings.push(warn)
       }
     }
+    if (stockWarnings.length) alert('Dispatch saved, but stock was NOT updated for:\n\n' + stockWarnings.join('\n'))
 
     await supabase.from('activity').insert({
       type: 'dispatch', title: `Dispatch: ${manForm.customer}`,
@@ -687,9 +712,12 @@ export default function Dispatch() {
     if (!window.confirm(`Delete dispatch for ${dispatch.customer_name || 'unknown'} (Inv #${dispatch.invoice_number || '—'})?\n\nThis will restore stock levels.`)) return
     setDeletingId(dispatch.id)
     try {
+      const stockWarnings = []
       for (const item of dispatch.dispatch_items || []) {
-        await restoreToFreezerAliased(item.product_code, item.units_dispatched)
+        const warn = await restoreToFreezerAliased(item.product_code, item.units_dispatched)
+        if (warn) stockWarnings.push(warn)
       }
+      if (stockWarnings.length) alert('Dispatch deleted, but stock was NOT restored for:\n\n' + stockWarnings.join('\n'))
       await supabase.from('dispatch_items').delete().eq('dispatch_id', dispatch.id)
       await supabase.from('dispatches').delete().eq('id', dispatch.id)
       await supabase.from('activity').insert({
@@ -742,8 +770,10 @@ export default function Dispatch() {
 
     setEditSaving(true)
     try {
+      const stockWarnings = []
       for (const item of editingDispatch.dispatch_items || []) {
-        await restoreToFreezerAliased(item.product_code, item.units_dispatched)
+        const warn = await restoreToFreezerAliased(item.product_code, item.units_dispatched)
+        if (warn) stockWarnings.push(warn)
       }
       await supabase.from('dispatches').update({ date: editForm.date, customer_name: editForm.customer_name, invoice_number: editForm.invoice_number }).eq('id', editingDispatch.id)
       await supabase.from('dispatch_items').delete().eq('dispatch_id', editingDispatch.id)
@@ -756,8 +786,10 @@ export default function Dispatch() {
           qty: parseFloat(item.qty) || 0, dispatch_type: item.dispatch_type, units_dispatched: units,
           production_date: item.production_date || null, production_verified: item.production_verified || null,
         })
-        await deductFromFreezerAliased(item.product_code, units)
+        const warn = await deductFromFreezerAliased(item.product_code, units)
+        if (warn) stockWarnings.push(warn)
       }
+      if (stockWarnings.length) alert('Dispatch updated, but stock was NOT adjusted for:\n\n' + stockWarnings.join('\n'))
       await supabase.from('activity').insert({ type: 'dispatch', title: `Dispatch Updated: ${editForm.customer_name}`, description: `Inv #${editForm.invoice_number || '—'} — edited`, created_by_name: profile?.name || 'admin' })
       setEditingDispatch(null); setEditItems([]); loadData()
     } catch(err) { alert('Update failed: ' + err.message) }
@@ -890,8 +922,8 @@ export default function Dispatch() {
                     </table>
                   </div>
                   <div style={{display:'flex',gap:10,marginTop:12}}>
-                    <button className="btn btn-primary btn-full" onClick={saveExtracted}>
-                      {hasDuplicates ? `Save All (${Object.keys(duplicateFlags).length} duplicate will be skipped)` : 'Save All to Inventory'}
+                    <button className="btn btn-primary btn-full" onClick={() => runOnce(saveExtracted)} disabled={savingDispatch}>
+                      {savingDispatch ? 'Saving…' : hasDuplicates ? `Save All (${Object.keys(duplicateFlags).length} duplicate will be skipped)` : 'Save All to Inventory'}
                     </button>
                     <button className="btn btn-secondary" onClick={() => { setExtracted([]); setVerifiedItems({}); setDuplicateFlags({}); setEditingExtracted(false) }}>Discard</button>
                   </div>
@@ -924,7 +956,7 @@ export default function Dispatch() {
                   <button onClick={()=>setManLines(manLines.filter((_,j)=>j!==i))} style={{background:'none',border:'none',color:'var(--red)',cursor:'pointer',fontSize:16}}>×</button>
                 </div>
               ))}
-              {manLines.length > 0 && <button className="btn btn-primary btn-full" style={{marginTop:8}} onClick={saveManual}>Save Dispatch</button>}
+              {manLines.length > 0 && <button className="btn btn-primary btn-full" style={{marginTop:8}} onClick={() => runOnce(saveManual)} disabled={savingDispatch}>{savingDispatch ? 'Saving…' : 'Save Dispatch'}</button>}
             </div>
           </div>
         )}
@@ -1058,7 +1090,7 @@ export default function Dispatch() {
             ))}
             <button className="btn btn-secondary btn-sm" onClick={addEditItem} style={{ marginBottom:16 }}>+ Add Line</button>
             <div style={{ display:'flex', gap:10 }}>
-              <button className="btn btn-green btn-full" onClick={saveEdit} disabled={editSaving}>{editSaving ? 'Saving...' : 'Save Changes'}</button>
+              <button className="btn btn-green btn-full" onClick={() => runOnce(saveEdit)} disabled={editSaving || savingDispatch}>{editSaving ? 'Saving...' : 'Save Changes'}</button>
               <button className="btn btn-secondary" onClick={() => setEditingDispatch(null)}>Cancel</button>
             </div>
           </div>

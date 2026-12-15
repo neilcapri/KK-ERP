@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
+import { RM_ALIAS, resolveRMName } from '../lib/rawMaterialAlias'
 
 // ── Finished Goods groupings ──────────────────────────────
 const FG_GROUPS = [
@@ -278,24 +279,40 @@ export default function Inventory() {
     const fridayStart = new Date(getFridayISO() + 'T00:00:00').toISOString()
     const [src, bom, adj] = await Promise.all([
       supabase.from('sourcing').select('*').eq('rm_name', name).gte('date', sinceStr).order('date', { ascending: false }),
-      supabase.from('bom').select('product_code,qty_per_unit,unit').eq('rm_name', name),
+      // Match the RM itself AND any BOM names that alias to it (e.g. PNF's
+      // "Hazelnut Flour"/"Hazelnut" lines deduct from Hazelnuts in
+      // saveProduction via RM_ALIAS) — an exact .eq() missed those, so Notella
+      // Fudge runs never showed under Hazelnuts.
+      supabase.from('bom').select('product_code,rm_name,qty_per_unit,unit').or(
+        [name, ...Object.keys(RM_ALIAS).filter(k => RM_ALIAS[k] === name)]
+          .map(n => 'rm_name.ilike."' + n.replace(/"/g, '') + '"').join(',')
+      ),
       supabase.from('stock_adjustments').select('old_value,new_value,reason,created_at').eq('type', 'rm').eq('item_code', name).gte('created_at', fridayStart),
     ])
     let usedInProd = []
-    if (bom.data?.length) {
+    // Keep only rows that really resolve to this RM (ilike also treats _ / % as wildcards)
+    const bomRows = (bom.data || []).filter(b => (resolveRMName(b.rm_name) || '').trim().toLowerCase() === name.trim().toLowerCase())
+    if (bomRows.length) {
+      // A product can have SEVERAL rows resolving to this RM (PNF: Hazelnut
+      // Flour 5g + Hazelnut 6g) — keep them all and sum, don't overwrite.
       const bomByCode = {}
-      bom.data.forEach(b => { bomByCode[b.product_code] = b })
-      const codes = bom.data.map(b => b.product_code)
+      bomRows.forEach(b => { (bomByCode[b.product_code] = bomByCode[b.product_code] || []).push(b) })
+      const codes = Object.keys(bomByCode)
       const { data: prods } = await supabase.from('productions').select('*').in('product_code', codes).gte('date', sinceStr).order('date', { ascending: false })
       const rm = rms.find(r => r.name === name)
       // RM is deducted for the FULL batch (good + rejected units), same as saveProduction in Production.jsx
       usedInProd = (prods || []).map(p => {
-        const b = bomByCode[p.product_code]
-        if (!b) return p
-        const totalOutput = (p.output_units || 0) + (p.rejected_units || 0)
-        const rawQty = (b.qty_per_unit || 0) * totalOutput
-        const converted = rm ? convertToRMUnit(rawQty, b.unit, rm.unit) : null
-        return { ...p, rmQty: converted != null ? converted : rawQty, rmUnit: converted != null ? rm.unit : (b.unit || '') }
+        const rows = bomByCode[p.product_code]
+        if (!rows) return p
+        const totalOutput = (parseFloat(p.output_units) || 0) + (parseFloat(p.rejected_units) || 0)
+        let sum = 0, allConverted = true
+        rows.forEach(b => {
+          const rawQty = (parseFloat(b.qty_per_unit) || 0) * totalOutput
+          const converted = rm ? convertToRMUnit(rawQty, b.unit, rm.unit) : null
+          if (converted == null) allConverted = false
+          sum += converted != null ? converted : rawQty
+        })
+        return { ...p, rmQty: sum, rmUnit: allConverted && rm ? rm.unit : (rows[0].unit || '') }
       })
     }
     setRMHistory({ sourcing: src.data || [], used: usedInProd, adjustments: adj.error ? [] : (adj.data || []) })

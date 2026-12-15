@@ -1236,7 +1236,7 @@ export default function Inventory() {
                       <div style={{ fontSize: 11, color: 'var(--ink3)' }}>{disp.detail}</div>
                     </div>
                   )}
-                  <div className="field"><label>New Stock (g)</label>
+                  <div className="field"><label>New Stock{editItem.unit ? ' (' + editItem.unit + ')' : ''}</label>
                     <input type="number" value={editVal} onChange={e => setEditVal(e.target.value)} step="0.001" style={{ fontSize: 20, textAlign: 'center' }} autoFocus />
                   </div>
                   {disp && editVal && !isNaN(parseFloat(editVal)) && (

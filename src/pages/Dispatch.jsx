@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
 import { AI_MODEL, replyJSON } from '../lib/aiModel'
 import { BULK_CODES } from './Orders'
+import { ensureLatest, OUTDATED_MSG } from '../lib/versionCheck'
 
 // Pack sizes (PACK_SIZE) and the "made from another product's stock" links
 // (STOCK_ALIAS) used to be hard-coded here and kept manually in sync with Orders.jsx.
@@ -42,40 +43,56 @@ function resolveStockTarget(code, unitsDispatched) {
   return { code: alias.base, units: Math.round((unitsDispatched / alias.unitsPerBase) * 100) / 100 }
 }
 
-// Deducts a dispatched (non-pack) quantity from freezer stock, resolving
-// through STOCK_ALIAS first so bulk/slice codes hit the right product.
-async function deductFromFreezerAliased(code, unitsDispatched) {
+// ── Stock changes happen in the database ────────────────────────────────
+// Saving, editing and deleting a dispatch each call ONE Supabase function
+// (kk_save_dispatch / kk_edit_dispatch / kk_delete_dispatch — see
+// phase1_dispatch.sql). The dispatch, its lines and every stock change are
+// one transaction: all of it happens or none of it does. Stock is changed by
+// an amount inside the database ("−25 KWAL"), so two people saving at the
+// same moment can't overwrite each other, and every change is logged in
+// stock_movements. Each Save click carries its own request ID, so a
+// double-click or a retry can never create the same dispatch twice.
+//
+// This builds the payload for one dispatch line: which product's stock moves
+// and how. Packs (non-aliased) come off packed stock (auto-packing any
+// shortfall from the freezer, inside the database); everything else —
+// bulk, slices, units and aliased codes — comes off the freezer.
+function stockLine({ code, name, qty, type, unitsDispatched, productionDate, productionVerified }) {
+  const isAliased = !!STOCK_ALIAS[code]
+  const base = {
+    code, name: name || code, qty, type,
+    units_dispatched: unitsDispatched,
+    production_date: productionDate || null,
+    production_verified: productionVerified ?? null,
+  }
+  if (type === 'pack' && !isAliased) {
+    return { ...base, mode: 'pack', stock_code: code, packs: qty, pack_size: PACK_SIZE[code] || 1 }
+  }
   const target = resolveStockTarget(code, unitsDispatched)
-  const { data: prod, error: readErr } = await supabase.from('products').select('units,freezer_units,packed_units').eq('code', target.code).single()
-  if (readErr || !prod) return `${code}: stock NOT deducted — product ${target.code} not found${readErr ? ' (' + readErr.message + ')' : ''}`
-  // Use the known PACK_SIZE constant directly instead of reverse-engineering
-  // it from (units - freezer_units) / packed_units — that derivation quietly
-  // returns a wrong pack size the moment those three stock fields drift out
-  // of sync with each other (as happened once already with TRFCS), and there
-  // is no reason to guess at a number that's already known.
-  const ps = PACK_SIZE[target.code] || 1
-  // `??` not `||` — a freezer count of exactly 0 is real, and must not fall
-  // back to total units (which includes packed stock).
-  const freezer = parseFloat(prod.freezer_units ?? prod.units ?? 0) || 0
-  const packed = parseFloat(prod.packed_units) || 0
-  const newFreezer = Math.max(0, Math.round((freezer - target.units) * 100) / 100)
-  const newTotal = Math.round((newFreezer + packed * ps) * 100) / 100
-  const { error } = await supabase.from('products').update({ units: Math.max(0, newTotal), freezer_units: newFreezer }).eq('code', target.code)
-  if (error) return `${code}: stock NOT deducted from ${target.code} (${error.message})`
-  return null
+  return { ...base, mode: 'freezer', stock_code: target.code, stock_units: target.units }
 }
 
-// Reverses a dispatched quantity back onto freezer stock (delete/edit), same
-// alias resolution as the deduction path.
-async function restoreToFreezerAliased(code, unitsDispatched) {
-  const target = resolveStockTarget(code, unitsDispatched)
-  const { data: prod, error: readErr } = await supabase.from('products').select('units,freezer_units,packed_units').eq('code', target.code).single()
-  if (readErr || !prod) return `${code}: stock NOT restored — product ${target.code} not found${readErr ? ' (' + readErr.message + ')' : ''}`
-  const newFreezer = Math.round(((parseFloat(prod.freezer_units) || 0) + target.units) * 100) / 100
-  const newUnits = Math.round(((parseFloat(prod.units) || 0) + target.units) * 100) / 100
-  const { error } = await supabase.from('products').update({ units: newUnits, freezer_units: newFreezer }).eq('code', target.code)
-  if (error) return `${code}: stock NOT restored to ${target.code} (${error.message})`
-  return null
+// For dispatches saved before the database functions existed (no movement
+// log): what to put back on delete/edit, same as the old restore.
+function legacyRestore(items) {
+  return (items || []).map(i => {
+    const t = resolveStockTarget(i.product_code, parseFloat(i.units_dispatched) || 0)
+    return { stock_code: t.code, stock_units: t.units }
+  })
+}
+
+function newRequestId() {
+  return (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID()
+    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16) })
+}
+
+// Friendlier text for errors raised by the database functions.
+function rpcMessage(error) {
+  const m = (error && error.message) || String(error)
+  if (/function kk_\w+ .*does not exist|Could not find the function/i.test(m)) {
+    return 'The dispatch database functions are not installed yet — run phase1_dispatch.sql in Supabase. Nothing was saved.'
+  }
+  return m.replace(/^DUPLICATE_INVOICE:\s*/, '')
 }
 
 // The slips are printed by the Orders page (Print Packing Slips): one box per
@@ -210,99 +227,6 @@ function parseProdDate(dateStr) {
   return readDate(dateStr)
 }
 
-// ── Auto-packing logic ──────────────────────────────────────
-async function autoPackIfNeeded(productCode, packsNeeded, dispatchDate, createdByName, addLog) {
-  if (!productCode || !packsNeeded) return
-
-  const { data: prod } = await supabase
-    .from('products')
-    .select('code, name, units, freezer_units, packed_units')
-    .eq('code', productCode)
-    .single()
-
-  if (!prod) return
-
-  const packedAvailable = prod.packed_units || 0
-  if (packedAvailable >= packsNeeded) return
-
-  const shortfallPacks = packsNeeded - packedAvailable
-  const ps = PACK_SIZE[productCode] || 1
-  const shortfallUnits = shortfallPacks * ps
-
-  const freezerAvailable = prod.freezer_units || 0
-  if (freezerAvailable < shortfallUnits) {
-    if (addLog) addLog(`⚠ ${productCode}: not enough freezer stock for auto-pack (need ${shortfallUnits}, have ${freezerAvailable})`, 'warn')
-    return
-  }
-
-  if (addLog) addLog(`📦 Auto-packing ${shortfallPacks} packs (${shortfallUnits} units) of ${productCode}...`, '')
-
-  await supabase.from('packing_runs').insert({
-    date: dispatchDate,
-    product_code: productCode,
-    product_name: prod.name,
-    units_packed: shortfallUnits,
-    packs_produced: shortfallPacks,
-    units_per_pack: ps,
-    notes: 'Auto-packed for dispatch',
-    created_by_name: createdByName || 'auto',
-  })
-
-  const newFreezer = freezerAvailable - shortfallUnits
-  const newPacked = packedAvailable + shortfallPacks
-  const newTotal = newFreezer + (newPacked * ps)
-  await supabase.from('products').update({
-    freezer_units: newFreezer,
-    packed_units: newPacked,
-    units: newTotal,
-  }).eq('code', productCode)
-
-  const { data: bomItems } = await supabase
-    .from('packaging_bom')
-    .select('*')
-    .eq('product_code', productCode)
-
-  if (bomItems?.length) {
-    for (const item of bomItems) {
-      const { data: rm } = await supabase
-        .from('raw_materials')
-        .select('stock')
-        .eq('name', item.material_name)
-        .single()
-      if (rm) {
-        const newStock = Math.max(0, (rm.stock || 0) - (item.qty_per_pack * shortfallPacks))
-        await supabase.from('raw_materials').update({ stock: newStock }).eq('name', item.material_name)
-      }
-    }
-    if (addLog) addLog(`✓ Auto-packed ${productCode}: ${shortfallPacks} packs, packaging deducted`, 'ok')
-  }
-}
-
-async function deductFromPacked(productCode, packsDispatched) {
-  const { data: prod } = await supabase
-    .from('products')
-    .select('units, freezer_units, packed_units')
-    .eq('code', productCode)
-    .single()
-  if (!prod) return
-
-  const ps = PACK_SIZE[productCode] || 1
-  const unitsDispatched = packsDispatched * ps
-
-  let fromPacked = Math.min(prod.packed_units || 0, packsDispatched)
-  let fromFreezer = packsDispatched - fromPacked
-
-  const newPacked = (prod.packed_units || 0) - fromPacked
-  const newFreezer = (prod.freezer_units || 0) - (fromFreezer * ps)
-  const newTotal = Math.max(0, (prod.units || 0) - unitsDispatched)
-
-  await supabase.from('products').update({
-    packed_units: Math.max(0, newPacked),
-    freezer_units: Math.max(0, newFreezer),
-    units: newTotal,
-  }).eq('code', productCode)
-}
-
 export default function Dispatch() {
   const { profile } = useAuth()
   const [view, setView] = useState('ai')
@@ -319,6 +243,7 @@ export default function Dispatch() {
   const [deletingId, setDeletingId] = useState(null)
   const [manForm, setManForm] = useState({ date: new Date().toISOString().split('T')[0], customer: '', invoice: '' })
   const [manLines, setManLines] = useState([])
+  const [manRequestId, setManRequestId] = useState(() => newRequestId())
   const [manCode, setManCode] = useState('')
   const [manQty, setManQty] = useState('')
   const [manType, setManType] = useState('pack')
@@ -549,6 +474,7 @@ export default function Dispatch() {
         ;(slip.flags || []).forEach(f => addLog(`⚠ ${f}`, 'warn'))
       })
     })
+    allSlips.forEach(slip => { slip._rid = newRequestId() }) // one save ID per slip
     setExtracted(allSlips)
     if (allSlips.length > 0) {
       addLog('Verifying production dates...', '')
@@ -575,10 +501,21 @@ export default function Dispatch() {
     setProcessing(false)
   }
 
+  // A dispatch with no invoice number can't be caught by the invoice check —
+  // warn if the same customer already has a dispatch on that date.
+  async function sameDayDispatch(customer, date) {
+    const { data } = await supabase.from('dispatches').select('id, created_at, invoice_number')
+      .ilike('customer_name', (customer || '').trim()).eq('date', date).limit(1)
+    return data?.[0] || null
+  }
+
   async function saveExtracted() {
+    if (!(await ensureLatest())) { alert(OUTDATED_MSG); return }
     let savedSlips = 0
     let savedLines = 0
     let skippedDupes = 0
+    let failed = 0
+    const remaining = []
 
     for (let si = 0; si < extracted.length; si++) {
       const slip = extracted[si]
@@ -596,70 +533,59 @@ export default function Dispatch() {
           skippedDupes++
           continue
         }
+      } else {
+        const same = await sameDayDispatch(slip.customer, dateStr)
+        if (same && !window.confirm(`${slip.customer} already has a dispatch on ${dateStr} (no invoice #).\n\nSave this slip as ANOTHER dispatch?`)) {
+          addLog(`⏭ Skipped ${slip.customer} — already dispatched on ${dateStr}`, 'warn')
+          skippedDupes++
+          continue
+        }
       }
 
       addLog(`Saving: ${slip.customer} — date: ${dateStr}`)
-
-      const { data: dispatch, error: dispatchErr } = await supabase
-        .from('dispatches').insert({
-          date: dateStr, customer_name: slip.customer,
-          invoice_number: slip.invoice || '',
-          created_by_name: profile?.name || 'admin'
-        }).select().single()
-      if (dispatchErr) { addLog(`❌ Dispatch save error: ${dispatchErr.message}`, 'err'); continue }
-      savedSlips++
-
-      for (const item of slip.items || []) {
-        const units = calcUnits(item.code, item.qty, item.type)
-        const packs = item.type === 'pack' ? item.qty : null
+      const lines = (slip.items || []).map(item => {
         const prodDateStr = parseProdDate(item.production_date)
-        const key = `${item.code}_${prodDateStr}`
-        const prodVerified = prodDateStr ? verifiedItems[key] : null
-
-        // Aliased codes (KLRCup, banana bread slices, ...Bu bulk variants)
-        // have no "packed" stock of their own — no matter how the slip marks
-        // the line (pack/bulk/slice), it always comes straight out of the
-        // base product's freezer.
-        const isAliased = !!STOCK_ALIAS[item.code]
-
-        if (item.type === 'pack' && packs && !isAliased) {
-          await autoPackIfNeeded(item.code, packs, dateStr, profile?.name, addLog)
-        }
-
-        const { error: itemErr } = await supabase.from('dispatch_items').insert({
-          dispatch_id: dispatch.id,
-          product_code: item.code,
-          product_name: products.find(p => p.code === item.code)?.name || item.code,
-          qty: item.qty, dispatch_type: item.type, units_dispatched: units,
-          production_date: prodDateStr,
-          production_verified: prodVerified
+        return stockLine({
+          code: item.code,
+          name: products.find(p => p.code === item.code)?.name,
+          qty: item.qty, type: item.type,
+          unitsDispatched: calcUnits(item.code, item.qty, item.type),
+          productionDate: prodDateStr,
+          productionVerified: prodDateStr ? verifiedItems[`${item.code}_${prodDateStr}`] : null,
         })
-        if (itemErr) { addLog(`❌ Item error (${item.code}): ${itemErr.message}`, 'err'); continue }
-
-        if (item.type === 'pack' && packs && !isAliased) {
-          await deductFromPacked(item.code, packs)
-        } else {
-          const warn = await deductFromFreezerAliased(item.code, units)
-          if (warn) addLog('❌ ' + warn, 'err')
-        }
-
-        savedLines++
-      }
-
-      await supabase.from('activity').insert({
-        type: 'dispatch', title: `Dispatch: ${slip.customer}`,
-        description: `${slip.items?.length} lines · Inv #${slip.invoice || '—'}`,
-        created_by_name: profile?.name || 'admin'
       })
+      // The request ID is fixed per slip when it is read, so clicking Save
+      // again (or a retry after a network blip) can't save it twice.
+      if (!slip._rid) slip._rid = newRequestId()
+      const { data, error } = await supabase.rpc('kk_save_dispatch', {
+        p_request_id: slip._rid, p_date: dateStr, p_customer: slip.customer,
+        p_invoice: slip.invoice || '', p_lines: lines, p_by: profile?.name || 'admin',
+      })
+      if (error) {
+        addLog(`❌ ${slip.customer}: NOT saved — ${rpcMessage(error)}`, 'err')
+        failed++
+        remaining.push(slip)
+        continue
+      }
+      if (data?.duplicate) {
+        addLog(`↩ ${slip.customer}: already saved — not saved again`, 'warn')
+        continue
+      }
+      savedSlips++
+      savedLines += lines.length
     }
 
-    addLog(`✓ Saved ${savedSlips} slip(s), ${savedLines} lines. ${skippedDupes > 0 ? skippedDupes + ' duplicate(s) skipped.' : ''} Stock updated.`, 'ok')
-    setExtracted([]); setFiles([]); setVerifiedItems({}); setDuplicateFlags({}); loadData()
+    addLog(`✓ Saved ${savedSlips} slip(s), ${savedLines} lines.${skippedDupes ? ' ' + skippedDupes + ' skipped.' : ''}${failed ? ' ' + failed + ' FAILED — still listed below, fix and save again.' : ' Stock updated.'}`, failed ? 'err' : 'ok')
+    // Slips that failed stay on screen (with the same request IDs) so they can be fixed and re-saved.
+    setExtracted(remaining)
+    if (!remaining.length) { setFiles([]); setVerifiedItems({}); setDuplicateFlags({}) }
+    loadData()
   }
 
   async function saveManual() {
     if (!manForm.customer || !manLines.length) { alert('Add customer and at least one line.'); return }
     if (manForm.date > maxDispatchDate()) { alert(`Dispatch date ${manForm.date} is more than 14 days ahead — check the year.`); return }
+    if (!(await ensureLatest())) { alert(OUTDATED_MSG); return }
 
     // ── Duplicate check for manual entry too ──
     if (manForm.invoice) {
@@ -672,63 +598,38 @@ export default function Dispatch() {
         alert(`Invoice #${manForm.invoice} already exists for ${existing[0].customer_name} on ${existing[0].date}. Not saved — please check before re-entering.`)
         return
       }
+    } else {
+      const same = await sameDayDispatch(manForm.customer, manForm.date)
+      if (same && !window.confirm(`${manForm.customer} already has a dispatch on ${manForm.date} (no invoice #).\n\nSave this as ANOTHER dispatch?`)) return
     }
 
-    const { data: dispatch, error: err } = await supabase
-      .from('dispatches').insert({ date: manForm.date, customer_name: manForm.customer, invoice_number: manForm.invoice, created_by_name: profile?.name || 'admin' })
-      .select().single()
-    if (err) { alert('Save error: ' + err.message); return }
-
-    const stockWarnings = []
-    for (const line of manLines) {
-      const units = calcUnits(line.code, line.qty, line.type)
-      const packs = line.type === 'pack' ? line.qty : null
-      const isAliased = !!STOCK_ALIAS[line.code]
-
-      if (line.type === 'pack' && packs && !isAliased) {
-        await autoPackIfNeeded(line.code, packs, manForm.date, profile?.name, null)
-      }
-
-      await supabase.from('dispatch_items').insert({
-        dispatch_id: dispatch.id, product_code: line.code,
-        product_name: products.find(p => p.code === line.code)?.name || line.code,
-        qty: line.qty, dispatch_type: line.type, units_dispatched: units
-      })
-
-      if (line.type === 'pack' && packs && !isAliased) {
-        await deductFromPacked(line.code, packs)
-      } else {
-        const warn = await deductFromFreezerAliased(line.code, units)
-        if (warn) stockWarnings.push(warn)
-      }
-    }
-    if (stockWarnings.length) alert('Dispatch saved, but stock was NOT updated for:\n\n' + stockWarnings.join('\n'))
-
-    await supabase.from('activity').insert({
-      type: 'dispatch', title: `Dispatch: ${manForm.customer}`,
-      description: `${manLines.length} lines · Inv #${manForm.invoice || '—'}`,
-      created_by_name: profile?.name || 'admin'
+    const lines = manLines.map(line => stockLine({
+      code: line.code,
+      name: products.find(p => p.code === line.code)?.name,
+      qty: line.qty, type: line.type,
+      unitsDispatched: calcUnits(line.code, line.qty, line.type),
+    }))
+    const { data, error } = await supabase.rpc('kk_save_dispatch', {
+      p_request_id: manRequestId, p_date: manForm.date, p_customer: manForm.customer,
+      p_invoice: manForm.invoice || '', p_lines: lines, p_by: profile?.name || 'admin',
     })
-    setManLines([]); setManForm({ date: new Date().toISOString().split('T')[0], customer: '', invoice: '' }); loadData()
+    if (error) { alert('Dispatch NOT saved — nothing was changed.\n\n' + rpcMessage(error)); return }
+    if (data?.duplicate) alert('This dispatch was already saved — it was not saved again.')
+    setManLines([]); setManForm({ date: new Date().toISOString().split('T')[0], customer: '', invoice: '' })
+    setManRequestId(newRequestId())
+    loadData()
   }
 
   async function deleteDispatch(dispatch) {
     if (!window.confirm(`Delete dispatch for ${dispatch.customer_name || 'unknown'} (Inv #${dispatch.invoice_number || '—'})?\n\nThis will restore stock levels.`)) return
+    if (!(await ensureLatest())) { alert(OUTDATED_MSG); return }
     setDeletingId(dispatch.id)
     try {
-      const stockWarnings = []
-      for (const item of dispatch.dispatch_items || []) {
-        const warn = await restoreToFreezerAliased(item.product_code, item.units_dispatched)
-        if (warn) stockWarnings.push(warn)
-      }
-      if (stockWarnings.length) alert('Dispatch deleted, but stock was NOT restored for:\n\n' + stockWarnings.join('\n'))
-      await supabase.from('dispatch_items').delete().eq('dispatch_id', dispatch.id)
-      await supabase.from('dispatches').delete().eq('id', dispatch.id)
-      await supabase.from('activity').insert({
-        type: 'dispatch', title: `Dispatch Deleted: ${dispatch.customer_name}`,
-        description: `Inv #${dispatch.invoice_number || '—'} — stock restored`,
-        created_by_name: profile?.name || 'admin'
+      const { data, error } = await supabase.rpc('kk_delete_dispatch', {
+        p_dispatch: dispatch.id, p_legacy: legacyRestore(dispatch.dispatch_items), p_by: profile?.name || 'admin',
       })
+      if (error) alert('Dispatch NOT deleted — nothing was changed.\n\n' + rpcMessage(error))
+      else if (data && data.deleted === false) alert('This dispatch had already been deleted — stock was not restored twice.')
       loadData()
     } catch(err) { alert('Delete failed: ' + err.message) }
     setDeletingId(null)
@@ -757,6 +658,7 @@ export default function Dispatch() {
   async function saveEdit() {
     if (!editForm.customer_name) { alert('Customer name required'); return }
     if (editForm.date > maxDispatchDate()) { alert(`Dispatch date ${editForm.date} is more than 14 days ahead — check the year.`); return }
+    if (!(await ensureLatest())) { alert(OUTDATED_MSG); return }
 
     // ── Duplicate check on edit — only if invoice number changed ──
     if (editForm.invoice_number && editForm.invoice_number !== editingDispatch.invoice_number) {
@@ -774,28 +676,27 @@ export default function Dispatch() {
 
     setEditSaving(true)
     try {
-      const stockWarnings = []
-      for (const item of editingDispatch.dispatch_items || []) {
-        const warn = await restoreToFreezerAliased(item.product_code, item.units_dispatched)
-        if (warn) stockWarnings.push(warn)
-      }
-      await supabase.from('dispatches').update({ date: editForm.date, customer_name: editForm.customer_name, invoice_number: editForm.invoice_number }).eq('id', editingDispatch.id)
-      await supabase.from('dispatch_items').delete().eq('dispatch_id', editingDispatch.id)
-      for (const item of editItems) {
-        if (!item.product_code) continue
-        const units = calcUnits(item.product_code, parseFloat(item.qty) || 0, item.dispatch_type)
-        await supabase.from('dispatch_items').insert({
-          dispatch_id: editingDispatch.id, product_code: item.product_code,
-          product_name: products.find(p => p.code === item.product_code)?.name || item.product_code,
-          qty: parseFloat(item.qty) || 0, dispatch_type: item.dispatch_type, units_dispatched: units,
-          production_date: item.production_date || null, production_verified: item.production_verified || null,
+      const lines = editItems.filter(i => i.product_code).map(item => {
+        const qty = parseFloat(item.qty) || 0
+        return stockLine({
+          code: item.product_code,
+          name: products.find(p => p.code === item.product_code)?.name || item.product_name,
+          qty, type: item.dispatch_type,
+          unitsDispatched: calcUnits(item.product_code, qty, item.dispatch_type),
+          productionDate: item.production_date || null,
+          productionVerified: item.production_verified ?? null,
         })
-        const warn = await deductFromFreezerAliased(item.product_code, units)
-        if (warn) stockWarnings.push(warn)
+      })
+      const { error } = await supabase.rpc('kk_edit_dispatch', {
+        p_dispatch: editingDispatch.id, p_date: editForm.date, p_customer: editForm.customer_name,
+        p_invoice: editForm.invoice_number || '', p_lines: lines,
+        p_legacy: legacyRestore(editingDispatch.dispatch_items), p_by: profile?.name || 'admin',
+      })
+      if (error) {
+        alert('Dispatch NOT updated — nothing was changed.\n\n' + rpcMessage(error))
+      } else {
+        setEditingDispatch(null); setEditItems([]); loadData()
       }
-      if (stockWarnings.length) alert('Dispatch updated, but stock was NOT adjusted for:\n\n' + stockWarnings.join('\n'))
-      await supabase.from('activity').insert({ type: 'dispatch', title: `Dispatch Updated: ${editForm.customer_name}`, description: `Inv #${editForm.invoice_number || '—'} — edited`, created_by_name: profile?.name || 'admin' })
-      setEditingDispatch(null); setEditItems([]); loadData()
     } catch(err) { alert('Update failed: ' + err.message) }
     setEditSaving(false)
   }

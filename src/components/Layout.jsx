@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react'
 import { Outlet, NavLink, useNavigate } from 'react-router-dom'
+import { isOutdated, onOutdated } from '../lib/versionCheck'
 import { useAuth } from '../context/AuthContext'
 import ChatWidget from './ChatWidget'
 
@@ -22,6 +24,9 @@ export default function Layout() {
   const { profile, signOut, isAdmin } = useAuth()
   const navigate = useNavigate()
   const visibleItems = navItems.filter(item => item.roles.includes(profile?.role))
+  // Shown when a newer version of the app has been deployed (lib/versionCheck.js).
+  const [outdated, setOutdated] = useState(isOutdated())
+  useEffect(() => onOutdated(setOutdated), [])
 
   async function handleSignOut() {
     await signOut()
@@ -60,6 +65,12 @@ export default function Layout() {
 
       {/* Main Content */}
       <div className="main-content">
+        {outdated && (
+          <div style={{ position: 'sticky', top: 0, zIndex: 1000, background: '#E79B81', color: '#223824', padding: '10px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, fontSize: 13, fontWeight: 600 }}>
+            <span>A new version of KK ERP is available. Reload before saving anything — saves are blocked on the old version.</span>
+            <button onClick={() => window.location.reload()} style={{ background: '#223824', color: '#E3DDD1', border: 'none', borderRadius: 4, padding: '6px 14px', cursor: 'pointer', fontWeight: 700 }}>Reload</button>
+          </div>
+        )}
         <Outlet />
       </div>
 

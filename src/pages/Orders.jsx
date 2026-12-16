@@ -590,8 +590,62 @@ function isWeekOrder(order, offset = 0) {
 const UNITS_PER_PACK_MAP = PACK_SIZE
 const TRAY_YIELD_MAP = TRAY_YIELD
 
+// ── Last 3 production dates per product, for the slip's Prod. Date column ──
+// Products with no stock of their own (bulk variants, slices, 2-packs) are
+// baked under their base code, so both codes are searched. Only runs on or
+// before each order's dispatch date count. Returns orderId -> code -> ['22 NOV', ...]
+const SLIP_MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC']
+function slipDate(iso) {
+  const [, m, d] = iso.split('-')
+  return d + ' ' + SLIP_MONTHS[parseInt(m, 10) - 1]
+}
+async function recentProductionDates(ordersInput) {
+  const today = new Date().toISOString().split('T')[0]
+  const codes = new Set()
+  ordersInput.forEach(o => (o.order_items || []).forEach(i => {
+    if (!i.product_code) return
+    codes.add(i.product_code)
+    if (STOCK_ALIAS[i.product_code]) codes.add(STOCK_ALIAS[i.product_code].base)
+  }))
+  if (!codes.size) return {}
+  const latest = ordersInput.map(o => o.dispatch_date || today).sort().pop()
+  const from = new Date(latest + 'T00:00:00'); from.setDate(from.getDate() - 180)
+  const { data, error } = await supabase.from('productions')
+    .select('product_code,date,output_units')
+    .in('product_code', [...codes])
+    .lte('date', latest)
+    .gte('date', from.toISOString().split('T')[0])
+    .order('date', { ascending: false })
+    .limit(5000)
+  if (error) { console.error('Recent production dates failed', error); return {} }
+  const rows = (data || []).filter(r => parseFloat(r.output_units || 0) > 0)
+
+  const result = {}
+  ordersInput.forEach(o => {
+    const cutoff = o.dispatch_date || today
+    result[o.id] = {}
+    ;(o.order_items || []).forEach(i => {
+      const code = i.product_code
+      if (!code) return
+      const base = STOCK_ALIAS[code]?.base
+      const dates = [...new Set(rows
+        .filter(r => (r.product_code === code || r.product_code === base) && r.date <= cutoff)
+        .map(r => r.date))].sort().reverse().slice(0, 3)
+      result[o.id][code] = dates.map(slipDate)
+    })
+  })
+  return result
+}
+
 // ── Dispatch slip — packs only for pack items, units for bulk ──
-function printDispatchSlip(ordersInput) {
+async function printDispatchSlip(ordersInput) {
+  // Open the tab right away (inside the click) so pop-up blockers allow it,
+  // then fill it once the production dates come back.
+  const w = window.open('', '_blank')
+  if (!w) { alert('Please allow pop-ups to print slips.'); return }
+  w.document.open(); w.document.write('<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;padding:40px">Loading recent production dates&hellip;</body></html>'); w.document.close()
+  const recentDates = await recentProductionDates(ordersInput)
+
   // One customer per page (2026-12-02). Two slips side by side meant photos
   // of one slip caught its neighbour too, and the AI slip reader mixed lines
   // between them or read half-visible slips as extra customers. One slip per
@@ -618,6 +672,7 @@ function printDispatchSlip(ordersInput) {
 
   function renderOrder(order) {
     const items = order.order_items || []
+    const orderDates = recentDates[order.id] || {}
     const scaleClass = scaleClassFor(items.length)
     const itemRows = items.map(function(item) {
       const isBulk = item.item_type === 'bulk' || (item.product_code && (item.product_code.endsWith('Bu') || BULK_CODES.has(item.product_code)))
@@ -634,7 +689,8 @@ function printDispatchSlip(ordersInput) {
       return '<tr>' +
         '<td>' + (item.product_name || '') + ' <span style="font-weight:700">(' + (item.product_code || '') + ')</span></td>' +
         '<td style="text-align:center;font-weight:900">' + displayQty + '</td>' +
-        '<td style="background:#fffde7">&nbsp;</td>' +
+        runCells(orderDates[item.product_code]) +
+        '<td class="pd other"><div class="olbl"><span>Qty</span><span>Date</span></div><div class="obox"><span class="wbox q"></span><span class="wbox d"></span></div></td>' +
         '</tr>'
     }).join('')
 
@@ -647,12 +703,23 @@ function printDispatchSlip(ordersInput) {
       '<div class="table-wrap"><table style="--pv:' + usedScales.get(scaleClass).padV + 'px;--fs:' + usedScales.get(scaleClass).font + 'px">' +
         '<thead><tr>' +
           '<th>Product</th>' +
-          '<th style="width:110px;text-align:center">Packs / Units</th>' +
-          '<th style="width:280px;background:#fffde7">Prod. Date(s)</th>' +
+          '<th style="width:80px;text-align:center">Packs / Units</th>' +
+          '<th colspan="3" class="pdh" style="width:225px">Production run &mdash; write qty from each</th>' +
+          '<th class="pdh" style="width:175px">Other run</th>' +
         '</tr></thead>' +
         '<tbody>' + itemRows + '</tbody>' +
       '</table></div>' +
     '</div>'
+  }
+
+  // The last 3 production runs, each with a box to write how many packs came
+  // from that run. A run that doesn't exist prints as a dash (no box).
+  function runCells(dates) {
+    const d = dates || []
+    return [0, 1, 2].map(i => d[i]
+      ? '<td class="pd run"><div class="rlbl">' + d[i] + '</div><span class="wbox q"></span></td>'
+      : '<td class="pd run empty">' + (i === 0 ? '<div class="rlbl">none logged</div>' : '') + '</td>'
+    ).join('')
   }
 
   function renderPage(pageOrders, pageNum, total) {
@@ -683,7 +750,7 @@ function printDispatchSlip(ordersInput) {
     '@page { size: letter; margin: 8mm; }',
     'body { width: 199mm; }',
     '.page { width: 199mm; page-break-after: always; break-after: page; }',
-    'td { padding: var(--pv) 10px; font-size: var(--fs); }',
+    'td { padding: var(--pv) 10px; font-size: max(14px, var(--fs)); }', // text never below 14px — only the writing boxes shrink further
     '.page:last-child { page-break-after: auto; break-after: auto; }',
     '.page-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #000; padding-bottom: 4px; margin-bottom: 8px; flex-shrink: 0; }',
     '.logo { font-size: 13px; font-weight: 900; letter-spacing: 2px; }',
@@ -702,13 +769,27 @@ function printDispatchSlip(ordersInput) {
     // the scale-175 rule if, for some reason, a table has no scale class).
     'td { border-bottom: 1px solid #999; vertical-align: middle; word-break: break-word; }',
     'tr:last-child td { border-bottom: none; }',
+    // Production-date writing area. Box height follows the row's font size, so
+    // fitToPage shrinks the boxes too when a long order has to fit one page.
+    'th.pdh { background: #fff3c4; text-align: center; font-size: 11px; }',
+    'td.pd { background: #fffde7; border-left: 1px solid #bbb; padding: 3px 6px; text-align: center; vertical-align: middle; }',
+    'td.run { width: 75px; }',
+    'td.run.empty { background: #f4f4f4; }',
+    '.rlbl { font-size: 11px; line-height: 12px; font-weight: 700; color: #555; letter-spacing: .5px; margin-bottom: 1px; white-space: nowrap; }',
+    '.run.empty .rlbl { font-weight: 400; font-style: italic; }',
+    '.olbl, .obox { display: flex; gap: 6px; }',
+    '.olbl span { font-size: 10px; line-height: 12px; margin-bottom: 1px; color: #777; text-transform: uppercase; text-align: left; }',
+    '.olbl span:first-child, .wbox.q { width: 46px; flex-shrink: 0; }',
+    '.olbl span:last-child, .wbox.d { flex: 1; }',
+    '.wbox { display: inline-block; height: max(20px, calc(var(--fs) * 2)); border: 1.5px solid #333; background: #fff; vertical-align: middle; }',
+    '.run .wbox.q { width: 52px; }',
     scaleRules,
     '@media print { body { margin: 0; } }',
   ].join('\n')
 
   const html = '<!DOCTYPE html><html><head><title>KK Dispatch Slips</title><style>' + css + '</style></head><body>' +
     bodyHtml + '</body></html>'
-  const w = window.open('', '_blank'); w.document.write(html); w.document.close()
+  w.document.open(); w.document.write(html); w.document.close()
   fitToPage(w.document)
   w.print()
 }

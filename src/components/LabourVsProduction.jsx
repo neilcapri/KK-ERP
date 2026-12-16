@@ -31,6 +31,15 @@ function localDate(d) {
 function localDayStartISO(dateStr) { return new Date(dateStr + 'T00:00:00').toISOString() }
 function localDayEndISO(dateStr)   { return new Date(dateStr + 'T23:59:59.999').toISOString() }
 
+// A shift still open after this many hours is almost certainly a forgotten
+// clock-out — stop counting it so it doesn't inflate the live total.
+const MAX_OPEN_SHIFT_HOURS = 12
+
+function openShiftHours(clockIn, nowMs) {
+  const hrs = (nowMs - new Date(clockIn).getTime()) / 3600000
+  return Math.max(0, Math.min(MAX_OPEN_SHIFT_HOURS, hrs))
+}
+
 function getRange(period, customDate) {
   if (customDate) {
     return { start: customDate, end: customDate }
@@ -60,8 +69,15 @@ export default function LabourVsProduction() {
   const [customDate, setCustomDate] = useState('')
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [now, setNow] = useState(Date.now())
 
   useEffect(() => { load(period, customDate) }, [period, customDate])
+
+  // Tick every 30s so labour cost for people still clocked in keeps adding up.
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 30000)
+    return () => clearInterval(t)
+  }, [])
 
   async function load(p, cd) {
     setLoading(true)
@@ -72,20 +88,28 @@ export default function LabourVsProduction() {
       // ── 1. Labour cost ──
       const { data: entries } = await supabase
         .from('time_entries')
-        .select('employee_id, hours_worked, clock_in')
+        .select('employee_id, hours_worked, clock_in, clock_out')
         .gte('clock_in', localDayStartISO(start))
         .lte('clock_in', localDayEndISO(end))
 
-      let labourCost = 0, totalHours = 0
+      // Finished shifts use hours_worked (set at clock-out). Shifts with no
+      // clock-out yet are kept as a list and counted live at render time.
+      let closedCost = 0, closedHours = 0
+      const openShifts = []
       if (entries?.length) {
         const empIds = [...new Set(entries.map(e => e.employee_id))]
         const { data: emps } = await supabase.from('employees').select('id, hourly_rate').in('id', empIds)
         const rateMap = {}
-        ;(emps || []).forEach(e => { rateMap[e.id] = e.hourly_rate || 0 })
+        ;(emps || []).forEach(e => { rateMap[e.id] = parseFloat(e.hourly_rate) || 0 })
         entries.forEach(e => {
-          const hours = e.hours_worked || 0
-          totalHours += hours
-          labourCost += hours * (rateMap[e.employee_id] || 0)
+          const rate = rateMap[e.employee_id] || 0
+          if (!e.clock_out) {
+            openShifts.push({ clock_in: e.clock_in, rate })
+            return
+          }
+          const hours = parseFloat(e.hours_worked) || 0
+          closedHours += hours
+          closedCost += hours * rate
         })
       }
 
@@ -171,10 +195,25 @@ export default function LabourVsProduction() {
         })
       }
 
-      const ratio = labourCost > 0 && prodValue > 0 ? (labourCost / prodValue * 100) : 0
-      setData({ labourCost, prodValue, totalHours, totalUnits, ratio, dispatchValue, packingValue })
+      setData({ closedCost, closedHours, openShifts, prodValue, totalUnits, dispatchValue, packingValue })
+      setNow(Date.now())
     } catch(e) { console.error(e) }
     setLoading(false)
+  }
+
+  // Live labour = finished shifts + time so far on open shifts
+  let view = null
+  if (data) {
+    let liveHours = 0, liveCost = 0
+    data.openShifts.forEach(sh => {
+      const h = openShiftHours(sh.clock_in, now)
+      liveHours += h
+      liveCost += h * sh.rate
+    })
+    const labourCost = data.closedCost + liveCost
+    const totalHours = data.closedHours + liveHours
+    const ratio = labourCost > 0 && data.prodValue > 0 ? (labourCost / data.prodValue * 100) : 0
+    view = { ...data, labourCost, totalHours, ratio, onClock: data.openShifts.length }
   }
 
   const btnStyle = (active) => ({
@@ -212,32 +251,34 @@ export default function LabourVsProduction() {
 
       {loading ? (
         <div style={{ textAlign: 'center', padding: 20, color: 'var(--ink3)' }}>Loading...</div>
-      ) : !data ? null : (
+      ) : !view ? null : (
         <div>
           {/* 5 boxes */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 10, marginBottom: 16 }}>
-            {box('Labour Cost', '$' + data.labourCost.toFixed(0), data.totalHours.toFixed(1) + ' hrs worked', 'var(--red)')}
-            {box('Production Value', '$' + data.prodValue.toFixed(0), data.totalUnits.toLocaleString() + ' units produced', 'var(--kk-green)')}
-            {box('Labour %', data.prodValue > 0 ? data.ratio.toFixed(1) + '%' : '—',
-              data.ratio > 30 ? '⚠️ High' : data.ratio > 20 ? '~ Watch' : data.prodValue > 0 ? '✅ Healthy' : 'No data',
-              data.ratio > 30 ? 'var(--red)' : data.ratio > 20 ? 'var(--amber)' : 'var(--kk-green)'
+            {box('Labour Cost', '$' + view.labourCost.toFixed(0),
+              view.totalHours.toFixed(1) + ' hrs worked' + (view.onClock ? ' · ' + view.onClock + ' on the clock now' : ''),
+              'var(--red)')}
+            {box('Production Value', '$' + view.prodValue.toFixed(0), view.totalUnits.toLocaleString() + ' units produced', 'var(--kk-green)')}
+            {box('Labour %', view.prodValue > 0 ? view.ratio.toFixed(1) + '%' : '—',
+              view.ratio > 30 ? '⚠️ High' : view.ratio > 20 ? '~ Watch' : view.prodValue > 0 ? '✅ Healthy' : 'No data',
+              view.ratio > 30 ? 'var(--red)' : view.ratio > 20 ? 'var(--amber)' : 'var(--kk-green)'
             )}
-            {box('Dispatch Value', '$' + data.dispatchValue.toFixed(0), 'retail value shipped', 'var(--blue)')}
-            {box('Packing Value', '$' + data.packingValue.toFixed(0), 'auto-packed for dispatch', 'var(--purple)')}
+            {box('Dispatch Value', '$' + view.dispatchValue.toFixed(0), 'retail value shipped', 'var(--blue)')}
+            {box('Packing Value', '$' + view.packingValue.toFixed(0), 'auto-packed for dispatch', 'var(--purple)')}
           </div>
 
           {/* Ratio bar */}
-          {data.prodValue > 0 && (
+          {view.prodValue > 0 && (
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--ink3)', marginBottom: 4, fontFamily: 'var(--mono)' }}>
-                <span>Labour ${data.labourCost.toFixed(0)}</span>
-                <span>Production value ${data.prodValue.toFixed(0)}</span>
+                <span>Labour ${view.labourCost.toFixed(0)}</span>
+                <span>Production value ${view.prodValue.toFixed(0)}</span>
               </div>
               <div style={{ height: 8, background: 'var(--border)', borderRadius: 4, overflow: 'hidden' }}>
-                <div style={{ height: '100%', width: Math.min(100, data.ratio) + '%', background: data.ratio > 30 ? 'var(--red)' : data.ratio > 20 ? 'var(--amber)' : 'var(--kk-green)', borderRadius: 4, transition: 'width 0.4s' }} />
+                <div style={{ height: '100%', width: Math.min(100, view.ratio) + '%', background: view.ratio > 30 ? 'var(--red)' : view.ratio > 20 ? 'var(--amber)' : 'var(--kk-green)', borderRadius: 4, transition: 'width 0.4s' }} />
               </div>
               <div style={{ fontSize: 10, color: 'var(--ink3)', marginTop: 4, textAlign: 'center' }}>
-                For every $1 of labour → ${data.labourCost > 0 ? (data.prodValue / data.labourCost).toFixed(2) : '—'} in production value
+                For every $1 of labour → ${view.labourCost > 0 ? (view.prodValue / view.labourCost).toFixed(2) : '—'} in production value
               </div>
             </div>
           )}

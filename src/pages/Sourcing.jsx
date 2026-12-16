@@ -4,7 +4,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import Financials from './Financials'
 import { PACK_SIZE, loadProductConfig } from '../lib/productConfig'
-import { AI_MODEL, replyText } from '../lib/aiModel'
+import { AI_MODEL, replyJSON } from '../lib/aiModel'
 
 const API_HEADERS = {
   'Content-Type': 'application/json',
@@ -12,6 +12,70 @@ const API_HEADERS = {
   'anthropic-version': '2023-06-01',
   'anthropic-dangerous-direct-browser-access': 'true',
 }
+
+// Phone photos are often 5–12 MB, over the AI's image limit. Shrink to a
+// 1568px long edge (the most detail the model uses anyway) and re-encode as
+// JPEG. Falls back to the original file if the browser can't decode it.
+async function imageForAI(file) {
+  const readRaw = () => new Promise((res, rej) => {
+    const reader = new FileReader()
+    reader.onload = () => res({ base64: reader.result.split(',')[1], mediaType: file.type })
+    reader.onerror = rej
+    reader.readAsDataURL(file)
+  })
+  try {
+    const url = URL.createObjectURL(file)
+    const img = await new Promise((res, rej) => {
+      const i = new Image()
+      i.onload = () => res(i)
+      i.onerror = rej
+      i.src = url
+    })
+    const scale = Math.min(1, 1568 / Math.max(img.naturalWidth, img.naturalHeight))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(img.naturalWidth * scale)
+    canvas.height = Math.round(img.naturalHeight * scale)
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
+    URL.revokeObjectURL(url)
+    return { base64: canvas.toDataURL('image/jpeg', 0.9).split(',')[1], mediaType: 'image/jpeg' }
+  } catch {
+    return readRaw()
+  }
+}
+
+// Red if expired, amber if within 30 days, plain otherwise
+function expiryStyle(dateStr) {
+  if (!dateStr) return { color: 'var(--ink3)' }
+  const today = new Date(); today.setHours(0, 0, 0, 0)
+  const days = (new Date(dateStr + 'T00:00:00') - today) / 86400000
+  if (days < 0) return { color: 'var(--red)', fontWeight: 700 }
+  if (days <= 30) return { color: '#b7791f', fontWeight: 600 }
+  return { color: 'var(--ink3)' }
+}
+
+const LABEL_PROMPT = `You are reading the label of a food ingredient or packaging delivery to record its traceability info. Study the WHOLE image, including small inkjet / dot-matrix / laser-etched text on seams, flaps, lids, stickers and bag bottoms. Text may be rotated, curved, faint or bilingual (English/French).
+
+TASK 1 — LOT NUMBER (always try hard to find one)
+The lot code is often NOT labelled "Lot No." Treat any of these as the lot code:
+- LOT, Lot #, Lot No, L, L:, L# (e.g. "L25073", "L: 4471-B")
+- Batch, Batch No, B/N, BN, B.No, Lote, Lot/Lote, N° de lot, Code de lot
+- Code, Prod Code, Production Code, PC, Mfg Code, Run, Run #, Ref (when it is clearly a production ref)
+- Julian / date-style production codes (e.g. "25073", "P5073A", "2507314:32 A")
+- An UNLABELLED alphanumeric code printed on the same line as, or right next to, the best-before / expiry date (e.g. "BB 2027 MR 12  K5073B" → "K5073B")
+- An unlabelled inkjet line that is clearly a production code, not a date
+NEVER use as the lot: UPC/EAN barcode digits, item #, SKU, product/catalogue #, PO #, net weight, phone numbers, addresses, postal codes, website text, nutrition values, or the date itself.
+If several candidates exist, prefer an explicitly labelled one (LOT > BATCH > CODE > unlabelled). Keep the code exactly as printed (keep internal spaces, hyphens and letters; drop the label word and trailing punctuation). If you include a time stamp that is part of the code, keep it only if it is printed joined to the code.
+
+TASK 2 — EXPIRY / BEST-BEFORE DATE (only if printed)
+Look for: EXP, Expiry, Expires, Best Before, BB, BBE, Best By, Use By, Use Before, Meilleur avant, MA, BB/MA, Consommer avant, or a lone future date on the code line.
+Canadian bilingual month codes: JA=Jan, FE=Feb, MR=Mar, AL=Apr, MA=May, JN=Jun, JL=Jul, AU=Aug, SE=Sep, OC=Oct, NO=Nov, DE=Dec.
+- Convert to YYYY-MM-DD. If only month + year is printed, use the LAST day of that month.
+- Canadian "BB" dates are usually YY MM DD (e.g. "27 MR 12" = 2027-03-12). For all-numeric dates prefer YYYY/MM/DD, then DD/MM/YYYY; if genuinely ambiguous set expiry_ambiguous to true.
+- Do NOT use a packed-on, production, manufactured or "MFD"/"Packaged on" date as the expiry.
+- If no expiry/best-before is printed, return null — do not guess.
+
+Reply with ONLY this JSON, no other words:
+{"lot_number": string or null, "lot_label": the printed word next to it (e.g. "LOT", "L", "BATCH", "CODE") or "unlabelled" or null, "expiry_date": "YYYY-MM-DD" or null, "expiry_text": the date exactly as printed or null, "expiry_ambiguous": true/false}`
 
 export function Sourcing() {
   const { profile, isAdmin } = useAuth()
@@ -27,6 +91,9 @@ export function Sourcing() {
   const [lotPhoto, setLotPhoto] = useState(null)
   const [lotPhotoPreview, setLotPhotoPreview] = useState(null)
   const [lotOCR, setLotOCR] = useState('')
+  const [lotLabel, setLotLabel] = useState('')
+  const [expOCR, setExpOCR] = useState(null) // { date, text, ambiguous }
+  const [ocrMsg, setOcrMsg] = useState('')
   const [ocrLoading, setOcrLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   // 'ingredient' | 'packaging'
@@ -43,6 +110,7 @@ export function Sourcing() {
     unit: 'kg',
     manual_entry: false,
     lot_number: '',
+    expiry_date: '',
   })
 
   useEffect(() => { loadData() }, [])
@@ -75,11 +143,14 @@ export function Sourcing() {
       date: new Date().toISOString().split('T')[0],
       rm_name: '', supplier: '', qty_bags: '', qty_kg: '',
       unit: entryType === 'packaging' ? 'units' : 'kg',
-      manual_entry: false, lot_number: '',
+      manual_entry: false, lot_number: '', expiry_date: '',
     })
     setLotPhoto(null)
     setLotPhotoPreview(null)
     setLotOCR('')
+    setLotLabel('')
+    setExpOCR(null)
+    setOcrMsg('')
   }
 
   // When toggle switches, reset the RM selection
@@ -120,50 +191,59 @@ export function Sourcing() {
     const file = e.target.files?.[0]
     if (!file) return
     setLotPhoto(file)
-    const preview = URL.createObjectURL(file)
-    setLotPhotoPreview(preview)
+    setLotPhotoPreview(URL.createObjectURL(file))
     setOcrLoading(true)
     setLotOCR('')
+    setLotLabel('')
+    setExpOCR(null)
+    setOcrMsg('')
 
     try {
-      const base64 = await new Promise((res, rej) => {
-        const reader = new FileReader()
-        reader.onload = () => res(reader.result.split(',')[1])
-        reader.onerror = rej
-        reader.readAsDataURL(file)
-      })
+      const { base64, mediaType } = await imageForAI(file)
+      if (!['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(mediaType)) {
+        throw new Error('This photo format can\'t be read. Take the photo with the camera button instead.')
+      }
 
       const rmContext = form.rm_name
-        ? ' This label is for: ' + form.rm_name + (form.supplier ? ' from supplier ' + form.supplier : '') + '.'
+        ? 'This label is for: ' + form.rm_name + (form.supplier ? ' from supplier ' + form.supplier : '') + '.\n\n'
         : ''
-
-      const promptText = 'You are reading a food ingredient package label to extract the lot or batch number.' + rmContext + ' Study the entire image carefully.\n\nLook for these patterns (in order of priority):\n1. LOT: or LOT# or LOT followed by numbers/letters (e.g. "LOT:26 069", "LOT #261222", "LOT 21926")\n2. B.NO: or BATCH NO or Batch No: (e.g. "B.NO:CNC-2573-2025", "Batch No:173J72110216")\n3. A standalone alphanumeric code near best before date (e.g. "AP26073" above a best before line)\n4. Long barcode-style strings starting with letters then hyphens (e.g. "R-915-F-020-BP-25-...")\n5. Inkjet/dot-matrix printed codes on packaging seams\n\nRules:\n- Return ONLY the lot number value itself, no labels, no punctuation\n- If lot has spaces like "26 069" return it as "26 069"\n- If multiple codes exist, prefer the one labeled LOT or BATCH\n- Do NOT return best before dates or expiry dates\n- If you truly cannot find any lot or batch number, return NOTFOUND\n\nReturn just the lot number, nothing else.'
 
       const response = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: API_HEADERS,
         body: JSON.stringify({
           model: AI_MODEL,
-          max_tokens: 200,
+          max_tokens: 400,
           messages: [{
             role: 'user',
             content: [
-              { type: 'image', source: { type: 'base64', media_type: file.type, data: base64 } },
-              { type: 'text', text: promptText }
+              { type: 'image', source: { type: 'base64', media_type: mediaType, data: base64 } },
+              { type: 'text', text: rmContext + LABEL_PROMPT }
             ]
           }]
         })
       })
       const data = await response.json()
-      const text = replyText(data)
-      if (text && text !== 'NOTFOUND') {
-        setLotOCR(text)
-        setForm(f => ({ ...f, lot_number: text }))
-      } else {
-        setLotOCR('')
+      if (data.error) throw new Error(data.error.message)
+      const r = replyJSON(data)
+
+      const lot = (r.lot_number || '').toString().trim()
+      const exp = /^\d{4}-\d{2}-\d{2}$/.test(r.expiry_date || '') ? r.expiry_date : ''
+
+      if (lot) {
+        setLotOCR(lot)
+        setLotLabel(r.lot_label || '')
+        setForm(f => ({ ...f, lot_number: lot }))
       }
+      if (exp) {
+        setExpOCR({ date: exp, text: r.expiry_text || '', ambiguous: !!r.expiry_ambiguous })
+        setForm(f => ({ ...f, expiry_date: exp }))
+      }
+      if (!lot && !exp) setOcrMsg('Couldn\'t find a lot # or expiry on this photo. Retake it closer to the code, or type them in.')
+      else if (!lot) setOcrMsg('No lot # found. Retake closer to the printed code, or type it in.')
     } catch (err) {
       console.error('OCR failed', err)
+      setOcrMsg('Label read failed: ' + err.message)
     }
     setOcrLoading(false)
     if (photoInputRef.current) photoInputRef.current.value = ''
@@ -179,6 +259,7 @@ export function Sourcing() {
       qty_received: String(entry.qty_received),
       unit: entry.unit,
       lot_number: entry.lot_number || entry.batch_number || '',
+      expiry_date: entry.expiry_date || '',
     })
   }
 
@@ -202,6 +283,7 @@ export function Sourcing() {
         unit: editForm.unit,
         lot_number: editForm.lot_number,
         batch_number: editForm.lot_number,
+        expiry_date: editForm.expiry_date || null,
       }).eq('id', editingEntry.id)
 
       await supabase.from('activity').insert({
@@ -219,7 +301,7 @@ export function Sourcing() {
   }
 
   async function saveSourcing() {
-    const { date, rm_name, supplier, qty_kg, unit, lot_number } = form
+    const { date, rm_name, supplier, qty_kg, unit, lot_number, expiry_date } = form
     if (!rm_name || !qty_kg) { alert('Fill in raw material and quantity.'); return }
     setSaving(true)
 
@@ -247,6 +329,7 @@ export function Sourcing() {
         batch_number: lot_number,
         lot_photo_url,
         lot_number,
+        expiry_date: expiry_date || null,
         cost: 0,
         image_urls: lot_photo_url ? [lot_photo_url] : [],
         created_by_name: profile?.name
@@ -255,7 +338,7 @@ export function Sourcing() {
       await supabase.from('activity').insert({
         type: 'sourcing',
         title: rm_name + ' received' + (entryType === 'packaging' ? ' (Packaging)' : ''),
-        description: q + ' ' + unit + ' from ' + supplier + (lot_number ? ' \u00b7 Lot: ' + lot_number : ''),
+        description: q + ' ' + unit + ' from ' + supplier + (lot_number ? ' \u00b7 Lot: ' + lot_number : '') + (expiry_date ? ' \u00b7 Exp: ' + expiry_date : ''),
         created_by_name: profile?.name
       })
 
@@ -388,7 +471,7 @@ export function Sourcing() {
               <div className="card-title">Recent Sourcing</div>
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>Date</th><th>Material</th><th>Qty</th><th>Supplier</th><th>Lot #</th><th style={{width:60}}></th></tr></thead>
+                  <thead><tr><th>Date</th><th>Material</th><th>Qty</th><th>Supplier</th><th>Lot #</th><th>Exp</th><th style={{width:60}}></th></tr></thead>
                   <tbody>
                     {entries.map(e => (
                       <tr key={e.id}>
@@ -401,6 +484,9 @@ export function Sourcing() {
                           {e.lot_photo_url && (
                             <a href={e.lot_photo_url} target="_blank" rel="noopener noreferrer" style={{ marginLeft: 4, fontSize: 10, color: 'var(--kk-green)' }}>📷</a>
                           )}
+                        </td>
+                        <td style={{ fontSize: 11, whiteSpace: 'nowrap', ...expiryStyle(e.expiry_date) }}>
+                          {e.expiry_date || '—'}
                         </td>
                         <td style={{ display:'flex', gap:4 }}>
                           <button onClick={() => openEdit(e)}
@@ -545,8 +631,23 @@ export function Sourcing() {
               {lotPhotoPreview && (
                 <img src={lotPhotoPreview} alt="Label" style={{ width: '100%', borderRadius: 8, maxHeight: 150, objectFit: 'contain', background: '#f5f5f5', marginBottom: 8 }} />
               )}
-              {ocrLoading && <div style={{ fontSize: 12, color: 'var(--ink3)', marginBottom: 8 }}>⏳ Reading lot number...</div>}
-              {lotOCR && <div style={{ fontSize: 12, color: 'var(--green)', marginBottom: 8 }}>✅ Lot # detected: <strong>{lotOCR}</strong></div>}
+              {ocrLoading && <div style={{ fontSize: 12, color: 'var(--ink3)', marginBottom: 8 }}>⏳ Reading lot # and expiry...</div>}
+              {lotOCR && (
+                <div style={{ fontSize: 12, color: 'var(--green)', marginBottom: 4 }}>
+                  ✅ Lot # detected: <strong>{lotOCR}</strong>
+                  {lotLabel && lotLabel.toUpperCase() !== 'LOT' && (
+                    <span style={{ color: 'var(--ink3)' }}> (printed as {lotLabel === 'unlabelled' ? 'an unlabelled code' : '"' + lotLabel + '"'} — check it)</span>
+                  )}
+                </div>
+              )}
+              {expOCR && (
+                <div style={{ fontSize: 12, color: expOCR.ambiguous ? 'var(--amber, #b7791f)' : 'var(--green)', marginBottom: 4 }}>
+                  {expOCR.ambiguous ? '⚠️' : '✅'} Expiry detected: <strong>{expOCR.date}</strong>
+                  {expOCR.text && <span style={{ color: 'var(--ink3)' }}> (label says "{expOCR.text}")</span>}
+                  {expOCR.ambiguous && <span> — date order unclear, please confirm</span>}
+                </div>
+              )}
+              {ocrMsg && <div style={{ fontSize: 12, color: 'var(--red)', marginBottom: 8 }}>{ocrMsg}</div>}
             </div>
 
             {/* Lot # / Ref # field */}
@@ -560,6 +661,17 @@ export function Sourcing() {
                 placeholder={entryType === 'packaging' ? 'e.g. PO-1234 or batch ref' : 'e.g. LOT2024-001'}
               />
             </div>
+
+            {/* Expiry / Best Before — ingredients only, blank if not printed */}
+            {entryType !== 'packaging' && (
+              <div className="field">
+                <label>Expiry / Best Before {expOCR ? '(auto-filled — edit if needed)' : '(optional)'}</label>
+                <input type="date"
+                  value={form.expiry_date}
+                  onChange={e => setForm(f => ({ ...f, expiry_date: e.target.value }))}
+                />
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: 10 }}>
               <button className="btn btn-amber btn-full" onClick={saveSourcing} disabled={saving}>
@@ -604,6 +716,10 @@ export function Sourcing() {
             <div className="field">
               <label>Lot / Ref #</label>
               <input type="text" value={editForm.lot_number} onChange={e => setEditForm(f => ({ ...f, lot_number: e.target.value }))} placeholder="e.g. LOT2024-001" />
+            </div>
+            <div className="field">
+              <label>Expiry / Best Before</label>
+              <input type="date" value={editForm.expiry_date || ''} onChange={e => setEditForm(f => ({ ...f, expiry_date: e.target.value }))} />
             </div>
             <div style={{ display:'flex', gap:10 }}>
               <button className="btn btn-amber btn-full" onClick={saveEdit} disabled={editSaving}>

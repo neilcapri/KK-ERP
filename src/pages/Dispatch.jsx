@@ -108,10 +108,14 @@ function buildSlipPrompt(products) {
 
 LAYOUT OF EACH SLIP (printed by our system, then filled in by hand):
 - Top of the box: the customer name (printed, bold), the dispatch date (printed, format YYYY-MM-DD), and "Inv #:" followed by a HANDWRITTEN invoice number (usually 4 digits). Read the invoice number digit by digit.
-- Then a table with three columns: PRODUCT | PACKS / UNITS | PROD. DATE(S)
+- Then a table: PRODUCT | PACKS / UNITS | three PRODUCTION RUN boxes | OTHER RUN (Qty + Date)
   - PRODUCT: a printed product name followed by the printed product code in brackets, e.g. "Protein Choco Muffins (PCC)". Copy the code inside the brackets EXACTLY, including upper/lower case (e.g. HPCo, PVBRGBu, VPCAN2P). Never replace it with a different code.
-  - PACKS / UNITS: a printed number. This is qty. A circle drawn around it does not change it. If a different number is handwritten beside or over it, use the handwritten number and add a flag.
-  - PROD. DATE(S): handwritten production date like "22 NOV" or "16 oct". Return it as YYYY-MM-DD using the year of the slip's dispatch date (if that would put the production date after the dispatch date, use the year before).
+  - PACKS / UNITS: a printed number. This is the total qty for the row. A circle drawn around it does not change it.
+  - PRODUCTION RUN boxes: up to three cells, each with a small PRINTED date on top (e.g. "12 DEC") and an empty box below it. The packer HANDWRITES in a box how many packs/units came from that run. A printed date with an empty box was NOT used — ignore it. A tick or check mark in a box with no number means the whole row qty came from that run. Grey cells / "none logged" have no run.
+  - OTHER RUN: a handwritten Qty box and a handwritten Date box, used when the stock came from a run that isn't printed. Read the date like "22 NOV" or "16 oct".
+  - Return one ITEM PER RUN USED, with the qty written for that run and its production date. Convert every date to YYYY-MM-DD using the year of the slip's dispatch date (if that would put the production date after the dispatch date, use the year before).
+  - If the per-run quantities don't add up to the printed PACKS / UNITS number, add a flag with the numbers, e.g. "PCC: runs 4 + 1 = 5, slip says 6".
+  - OLDER SLIPS have a single blank "PROD. DATE(S)" column instead of run boxes, with handwriting like "22 NOV" or "24 - 30 NOV / 6 - 3 OCT" (24 from 30 Nov, 6 from 3 Oct). Read those the same way: one item per date.
 
 WHICH SLIPS TO READ:
 - A photo often shows several slips side by side, or a binder with other pages behind. Only extract a slip if its header (customer name and Inv #) AND its product rows are fully visible in the photo.
@@ -119,12 +123,12 @@ WHICH SLIPS TO READ:
 - Each separate slip box is a separate slip.
 
 READING THE ROWS:
-- Extract every row of a slip that is fully visible, top to bottom, in order. Tick marks and check marks next to rows mean "packed" — ignore them, they do not remove the row.
+- Extract every row of a slip that is fully visible, top to bottom, in order. Tick marks and check marks next to the product name or the qty mean "packed" — ignore them, they do not remove the row.
 - A row that is crossed out with a line through the product = skip it.
-- Several production dates in one row, e.g. "24 - 30 NOV" and "6 - 3 OCT": that means 24 from 30 Nov and 6 from 3 Oct. Return ONE ITEM PER DATE with its own qty. If those quantities don't add up to the printed qty, add a flag.
 - Several dates with no quantities, e.g. "13 NOV / 16 NOV": return one item with the first date and flag the row.
 - A digit that is scribbled out and rewritten: use the rewritten value. If you cannot tell which value is meant, use your best reading and add a flag naming the product.
-- No readable date in the Prod. Date cell (blank, or words like "done"): production_date = null and add a flag naming the product.
+- Nothing written in any run box and no Other run date (or words like "done"): one item with the printed qty, production_date = null, and add a flag naming the product. Unused printed dates do NOT count.
+- An Other run qty with no readable date: production_date = null and flag it.
 
 VALID PRODUCT CODES (code = name):
 ${codeList}

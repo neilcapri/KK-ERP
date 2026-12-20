@@ -8,7 +8,8 @@ import { RM_ALIAS, resolveRMName } from '../lib/rawMaterialAlias'
 // ── Finished Goods groupings ──────────────────────────────
 const FG_GROUPS = [
   { label: 'Muffins',       codes: ['PBB','PCC','KLR','KLRCup','KCC','KVC'] },
-  { label: 'Loaves',        codes: ['PVBB','GBL','KPL','CCL','BAGL','PVFB'] },
+  { label: 'Loaves',        codes: ['PVBB','GBL','KPL','CCL'] },
+  { label: 'Bread',         codes: ['BAGL','PVFB'] },
   { label: 'Donuts',        codes: ['KSCD','KHD','VPBD'] },
   { label: 'Paleo Cookies', codes: ['HPCo','HPC','POS','PGCo','PVHC','PVHCBu'] },
   { label: 'Keto Cookies',  codes: ['KAB','KWAL','KABIS','KCOC','KSCo','KSCO'] },

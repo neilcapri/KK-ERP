@@ -112,6 +112,14 @@ function customCakeWipNeeds(cfg, qty) {
   return needs
 }
 
+// WIP stock (slabs, jams, frostings, fillings) lives in products.units. Every
+// WIP stock move also writes the same value to freezer_units — otherwise
+// logging a new WIP batch (which rebuilt units from freezer_units) silently
+// undid every deduction made since the last batch.
+async function setWIPStock(code, newUnits) {
+  return supabase.from('products').update({ units: newUnits, freezer_units: newUnits }).eq('code', code)
+}
+
 function buildCakeTag(cfg) {
   // filling + flavour were added 2026-11; older tags have only 4 fields and
   // still parse (filling defaults to None).
@@ -628,14 +636,15 @@ export default function Production() {
 
     // ── RM deducted for TOTAL output (you used those ingredients) ──
     const { data: prod } = await supabase.from('products')
-      .select('units,name,freezer_units,packed_units').eq('code', code).single()
+      .select('units,name,freezer_units,packed_units,category').eq('code', code).single()
     const ps = PACK_SIZE[code] || 1
-    const currentFreezer = prod?.freezer_units ?? prod?.units ?? 0
+    const isWipProduct = prod?.category === 'WIP'
+    const currentFreezer = isWipProduct ? (prod?.units ?? 0) : (prod?.freezer_units ?? prod?.units ?? 0)
     const currentPacked = prod?.packed_units ?? 0
 
     // ── Freezer gets GOOD units only ──
     const newFreezer = currentFreezer + goodUnits
-    const newTotal = newFreezer + (currentPacked * ps)
+    const newTotal = isWipProduct ? newFreezer : newFreezer + (currentPacked * ps)
     await supabase.from('products').update({ freezer_units: newFreezer, units: newTotal }).eq('code', code)
     addLog('✓ Freezer updated: +' + goodUnits + ' good units' + (rejected > 0 ? ' (' + rejected + ' rejected)' : '') + ' → ' + newFreezer + ' frozen', 'ok')
 
@@ -653,7 +662,7 @@ export default function Production() {
         if (!wip) { missedWip.push(need.label + ' (code ' + need.code + ' not found)'); continue }
         // No floor at 0 — if stock is insufficient, this goes negative on purpose
         // so shortages are visible instead of silently hidden.
-        await supabase.from('products').update({ units: (wip.units || 0) - need.qty }).eq('code', need.code)
+        await setWIPStock(need.code, (wip.units || 0) - need.qty)
         wipCount++
       }
       addLog('✓ ' + wipCount + ' WIP component(s) deducted for ' + totalOutput + ' custom cake(s) — ' + cakeConfig.slab + ' ' + cakeConfig.size + '" · ' + cakeConfig.layers + ' layers · ' + cakeConfig.frosting + ' frosting' + (cakeConfig.filling && cakeConfig.filling !== 'None' ? ' · ' + cakeConfig.filling + ' filling' : ''), 'ok')
@@ -682,7 +691,7 @@ export default function Production() {
             if (wip) {
               const deductQty = item.qty_per_unit * rmMultiplier
               // No floor at 0 — a shortage should show as a negative balance, not vanish.
-              await supabase.from('products').update({ units: (wip.units || 0) - deductQty }).eq('code', wipCode)
+              await setWIPStock(wipCode, (wip.units || 0) - deductQty)
               wipCount++
             }
           } else {
@@ -745,12 +754,15 @@ export default function Production() {
     setDeletingId(h.id)
     try {
       const { data: prod } = await supabase.from('products')
-        .select('units,freezer_units,packed_units').eq('code', h.product_code).single()
+        .select('units,freezer_units,packed_units,category').eq('code', h.product_code).single()
       if (prod) {
         const ps = PACK_SIZE[h.product_code] || 1
+        const isWipProduct = prod.category === 'WIP'
         // Reverse good units only (output_units already excludes rejected)
-        const newFreezer = Math.max(0, (prod.freezer_units ?? prod.units ?? 0) - h.output_units)
-        const packedUnits = prod.packed_units ?? 0
+        const newFreezer = isWipProduct
+          ? (prod.units ?? 0) - h.output_units
+          : Math.max(0, (prod.freezer_units ?? prod.units ?? 0) - h.output_units)
+        const packedUnits = isWipProduct ? 0 : (prod.packed_units ?? 0)
         const newTotal = newFreezer + (packedUnits * ps)
         await supabase.from('products').update({ freezer_units: newFreezer, units: newTotal }).eq('code', h.product_code)
       }
@@ -772,7 +784,7 @@ export default function Production() {
           for (const need of needs) {
             if (!need.code) continue
             const wip = wipCodes.find(w => w.code === need.code)
-            if (wip) await supabase.from('products').update({ units: (wip.units || 0) + need.qty }).eq('code', need.code)
+            if (wip) await setWIPStock(need.code, (wip.units || 0) + need.qty)
           }
         }
       } else {
@@ -790,7 +802,7 @@ export default function Production() {
               const wip = wipProduct || (wipProds || []).find(w => w.code === wipCode)
               if (wip) {
                 const restoreQty = item.qty_per_unit * rmMultiplier
-                await supabase.from('products').update({ units: (wip.units || 0) + restoreQty }).eq('code', wipCode)
+                await setWIPStock(wipCode, (wip.units || 0) + restoreQty)
               }
             } else {
               const rm = findRM(allRMs, item.rm_name)

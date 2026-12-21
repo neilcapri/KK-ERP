@@ -1955,7 +1955,13 @@ export default function Orders() {
                         <td><input type="checkbox" checked={selectedOrders.has(o.id)} onChange={() => toggleOrder(o.id)} style={{cursor:'pointer'}} /></td>
                         <td><span style={{ fontSize:11, color:'var(--ink3)', fontFamily:'var(--mono)' }}>{o.slip_number || '—'}</span></td>
                         <td><span className="code-tag">{o.order_number}</span></td>
-                        <td style={{ fontWeight:500 }}>{o.customer_name}</td>
+                        <td style={{ fontWeight:500 }}>
+                          {o.customer_name}
+                          {o.notes && <div style={{ marginTop:4, padding:'3px 6px', background:'#FFF8E1', borderLeft:'3px solid #FBC02D', borderRadius:3, fontSize:11, fontWeight:400, color:'var(--ink2)', whiteSpace:'pre-wrap', maxWidth:320 }}>📝 {o.notes}</div>}
+                          {(o.order_items || []).filter(i => i.notes).map((i, k) => (
+                            <div key={k} style={{ marginTop:2, fontSize:10, fontWeight:400, color:'var(--ink3)', maxWidth:320 }}><strong>{i.product_code || i.product_name}:</strong> {i.notes}</div>
+                          ))}
+                        </td>
                         <td style={{ fontSize:11 }}>{o.order_source}</td>
                         <td style={{ fontSize:11 }}>{o.dispatch_date || o.delivery_day || '—'}</td>
                         <td style={{ fontSize:11 }}>{o.order_items?.length || 0}</td>

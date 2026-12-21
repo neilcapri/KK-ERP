@@ -142,6 +142,22 @@ const CAKE_SLAB_OPTIONS = ['Chocolate', 'Vanilla', 'KLR']
 const CAKE_SIZE_OPTIONS = ['6', '9']
 const CAKE_LAYER_OPTIONS = ['2', '3', '4']
 const CAKE_FROSTING_OPTIONS = ['Chocolate', 'Vanilla Paleo', 'Vanilla Keto', 'Cream Cheese', 'Truffle Cream']
+// Display names — internal keys stay the same as Production.jsx so its
+// [CAKE:...] tags and WIP mappings keep working.
+const CAKE_FROSTING_LABELS = { Chocolate: 'Chocolate Ganache', 'Vanilla Paleo': 'Maple Sugar (Paleo Frosting)' }
+const frostingLabel = f => CAKE_FROSTING_LABELS[f] || f
+const CAKE_FILLING_OPTIONS = ['None', 'Strawberry Jam', 'Raspberry Jam', 'Hazelnut']
+// Named cakes — picking one pre-fills slab / filling / frosting. `frostings`
+// lists the allowed frostings; the first is the default. Keep in sync with
+// CAKE_FLAVOURS in Production.jsx.
+const CAKE_FLAVOURS = [
+  { name: 'Vanilla Strawberry',   slab: 'Vanilla',   filling: 'Strawberry Jam', frostings: ['Vanilla Paleo'] },
+  { name: 'Vanilla Raspberry',    slab: 'Vanilla',   filling: 'Raspberry Jam',  frostings: ['Vanilla Paleo'] },
+  { name: 'Chocolate Hazelnut',   slab: 'Chocolate', filling: 'Hazelnut',       frostings: ['Chocolate'] },
+  { name: 'Chocolate Raspberry',  slab: 'Chocolate', filling: 'Raspberry Jam',  frostings: ['Chocolate', 'Vanilla Paleo'] },
+  { name: 'Chocolate Strawberry', slab: 'Chocolate', filling: 'Strawberry Jam', frostings: ['Chocolate', 'Vanilla Paleo'] },
+  { name: 'Chocolate Truffle',    slab: 'Chocolate', filling: 'None',           frostings: ['Truffle Cream'] },
+]
 // Price depends on size + layers only (not slab/frosting) — kept in sync with
 // the same table in Production.jsx (CAKE_PRICE / priceForCake).
 const CAKE_PRICE = { '6-2': 15, '6-3': 20, '6-4': 30, '9-2': 20, '9-3': 30, '9-4': 40 }
@@ -154,10 +170,37 @@ function buildCakeNotes(item) {
   if (item.cake_slab) parts.push(item.cake_slab + ' slab')
   if (item.cake_size) parts.push(item.cake_size + '" size')
   if (item.cake_layers) parts.push(item.cake_layers + ' layers')
-  if (item.cake_frosting) parts.push(item.cake_frosting + ' frosting')
-  const spec = parts.length ? 'Custom Cake — ' + parts.join(', ') : ''
+  if (item.cake_filling && item.cake_filling !== 'None') parts.push(item.cake_filling + ' filling')
+  if (item.cake_frosting) { const l = frostingLabel(item.cake_frosting); parts.push(/frosting/i.test(l) ? l : l + ' frosting') }
+  const head = item.cake_flavour ? item.cake_flavour + ' Cake' : 'Cake'
+  const spec = (parts.length || item.cake_flavour) ? head + (parts.length ? ' — ' + parts.join(', ') : '') : ''
   if (!item.cake_extra) return spec
   return spec ? spec + ' | ' + item.cake_extra : item.cake_extra
+}
+
+// Reverse of buildCakeNotes — rebuilds the cake_* fields from a saved item's
+// notes so the Edit Order dropdowns come back filled in (cake choices are only
+// stored inside `notes`). Handles notes saved before flavours/fillings existed.
+function parseCakeNotes(notes) {
+  const out = {}
+  if (!notes) return out
+  const m = /^(?:Custom Cake(?: \(([^)]+)\))?|(.*?) ?Cake)(?: — ([^|]*))?(?: \| ([\s\S]*))?$/.exec(notes)
+  const flavour = m && (m[1] || m[2])
+  if (!m || (m[2] && !CAKE_FLAVOURS.some(f => f.name === m[2]))) { out.cake_extra = notes; return out }
+  if (flavour) out.cake_flavour = flavour
+  m[1] = m[3]; m[3] = m[4]
+  if (m[3]) out.cake_extra = m[3]
+  const labelToKey = Object.fromEntries(CAKE_FROSTING_OPTIONS.map(k => [frostingLabel(k), k]))
+  ;(m[1] || '').split(',').map(x => x.trim()).filter(Boolean).forEach(part => {
+    if (labelToKey[part]) out.cake_frosting = labelToKey[part]
+    else if (part.endsWith(' slab')) out.cake_slab = part.slice(0, -5)
+    else if (part.endsWith('" size')) out.cake_size = part.slice(0, -6)
+    else if (part.endsWith(' layers')) out.cake_layers = part.slice(0, -7)
+    else if (part.endsWith(' filling')) out.cake_filling = part.slice(0, -8)
+    else if (part.endsWith(' frosting')) { const f = part.slice(0, -9); out.cake_frosting = labelToKey[f] || f }
+  })
+  if (out.cake_slab && !out.cake_filling) out.cake_filling = 'None'
+  return out
 }
 
 // Sets one cake-option field on the item, rebuilds its `notes` string from the
@@ -166,12 +209,96 @@ function buildCakeNotes(item) {
 // Used by both the New Order and Edit Order modals (they pass their own
 // updateItem/updateEditItem as updateFn).
 function applyCakeOption(item, idx, field, val, updateFn) {
-  const merged = { ...item, [field]: val }
-  updateFn(idx, field, val)
+  let changes = { [field]: val }
+  if (field === 'cake_flavour') {
+    const f = CAKE_FLAVOURS.find(x => x.name === val)
+    if (f) changes = { cake_flavour: f.name, cake_slab: f.slab, cake_filling: f.filling, cake_frosting: f.frostings[0] }
+  } else if (field === 'cake_slab' || field === 'cake_filling') {
+    // Changing slab/filling by hand means it's no longer the named cake
+    const f = CAKE_FLAVOURS.find(x => x.name === item.cake_flavour)
+    if (f && f[field === 'cake_slab' ? 'slab' : 'filling'] !== val) changes.cake_flavour = ''
+  }
+  const merged = { ...item, ...changes }
+  Object.entries(changes).forEach(([k, v]) => updateFn(idx, k, v))
   updateFn(idx, 'notes', buildCakeNotes(merged))
-  if ((field === 'cake_size' || field === 'cake_layers') && merged.cake_size && merged.cake_layers) {
+  if (('cake_size' in changes || 'cake_layers' in changes) && merged.cake_size && merged.cake_layers) {
     updateFn(idx, 'price_per_pack', priceForCake(merged.cake_size, merged.cake_layers))
   }
+}
+
+// Picking one of the named cakes from the product dropdown. Every cake is
+// saved under the CSTCK product so Production / inventory / costing are
+// unchanged; the cake name goes in product_name and the line's notes.
+function pickCake(item, idx, name, updateFn, products) {
+  const f = CAKE_FLAVOURS.find(x => x.name === name); if (!f) return
+  const p = products.find(x => x.code === CUSTOM_CAKE_CODE)
+  const size = item.product_code === CUSTOM_CAKE_CODE && item.cake_size ? item.cake_size : '6'
+  const layers = item.product_code === CUSTOM_CAKE_CODE && item.cake_layers ? item.cake_layers : '2'
+  const changes = {
+    product_code: CUSTOM_CAKE_CODE, product_name: f.name + ' Cake',
+    cake_flavour: f.name, cake_slab: f.slab, cake_filling: f.filling,
+    cake_frosting: f.frostings.includes(item.cake_frosting) ? item.cake_frosting : f.frostings[0],
+    cake_size: size, cake_layers: layers, price_per_pack: priceForCake(size, layers),
+    packs_per_case: parseInt(p?.packs_per_case) || 1, units_per_pack: 1,
+  }
+  Object.entries(changes).forEach(([k, v]) => updateFn(idx, k, v))
+  if (item.packs) updateFn(idx, 'quantity', item.packs)
+  updateFn(idx, 'notes', buildCakeNotes({ ...item, ...changes }))
+}
+const CAKE_VALUE = 'CAKE:'
+const productSelectValue = item => item.product_code === CUSTOM_CAKE_CODE
+  ? (item.cake_flavour ? CAKE_VALUE + item.cake_flavour : CUSTOM_CAKE_CODE)
+  : (item.product_code || '')
+// Product dropdown options: regular products (Custom Cake hidden) + the cakes.
+function ProductOptions({ products, item }) {
+  return (<>
+    {products.filter(p => p.code !== CUSTOM_CAKE_CODE).map(p => <option key={p.code} value={p.code}>{p.code} — {p.name}</option>)}
+    <optgroup label="Cakes">
+      {CAKE_FLAVOURS.map(f => <option key={f.name} value={CAKE_VALUE + f.name}>{f.name} Cake</option>)}
+    </optgroup>
+    {item.product_code === CUSTOM_CAKE_CODE && !item.cake_flavour && <option value={CUSTOM_CAKE_CODE}>{item.product_name || 'Custom Cake'} (older order)</option>}
+  </>)
+}
+
+// Cake option picker shown under a Custom Cake line (New + Edit Order modals).
+function CakeOptions({ item, idx, updateFn, sel }) {
+  const s = { ...sel, width:'auto', padding:'6px 8px', fontSize:11 }
+  const flav = CAKE_FLAVOURS.find(x => x.name === item.cake_flavour)
+  const frostings = flav ? flav.frostings : CAKE_FROSTING_OPTIONS
+  const set = (field) => e => applyCakeOption(item, idx, field, e.target.value, updateFn)
+  return (
+    <div style={{ display:'flex', gap:6, flexWrap:'wrap', width:'100%', marginTop:2, background:'#fff', border:'1px dashed var(--kk-peach)', borderRadius:6, padding:8 }}>
+      {flav ? (
+        <span style={{ fontSize:11, color:'var(--ink2)', alignSelf:'center', marginRight:4 }}>
+          {flav.slab} slab{flav.filling !== 'None' ? ' · ' + flav.filling : ''}
+        </span>
+      ) : (<>
+        <select style={s} value={item.cake_slab || ''} onChange={set('cake_slab')}>
+          <option value="">Slab...</option>
+          {CAKE_SLAB_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
+        </select>
+        <select style={s} value={item.cake_filling || ''} onChange={set('cake_filling')}>
+          <option value="">Filling...</option>
+          {CAKE_FILLING_OPTIONS.map(o => <option key={o} value={o}>{o === 'None' ? 'No filling' : o}</option>)}
+        </select>
+      </>)}
+      <select style={s} value={item.cake_size || ''} onChange={set('cake_size')}>
+        <option value="">Size...</option>
+        {CAKE_SIZE_OPTIONS.map(o => <option key={o} value={o}>{o}"</option>)}
+      </select>
+      <select style={s} value={item.cake_layers || ''} onChange={set('cake_layers')}>
+        <option value="">Layers...</option>
+        {CAKE_LAYER_OPTIONS.map(o => <option key={o} value={o}>{o} layers</option>)}
+      </select>
+      {frostings.length === 1 && flav
+        ? <span style={{ fontSize:11, color:'var(--ink2)', alignSelf:'center' }}>· {frostingLabel(frostings[0])}</span>
+        : <select style={s} value={item.cake_frosting || ''} onChange={set('cake_frosting')}>
+            <option value="">Frosting...</option>
+            {frostings.map(o => <option key={o} value={o}>{frostingLabel(o)}</option>)}
+          </select>}
+      <input type="text" placeholder="Anything else (message, decoration)..." value={item.cake_extra || ''} onChange={set('cake_extra')} style={{ ...s, flex:1, minWidth:160 }} />
+    </div>
+  )
 }
 
 const S = {
@@ -1589,7 +1716,7 @@ export default function Orders() {
     setEditItems(prev => [...prev, { product_code: '', product_name: '', input_mode: 'packs', item_type: 'pack', packs: 1, cases: null, quantity: 1, packs_per_case: 6, units_per_pack: 1, price_per_pack: 0, notes: '', isNew: true }])
   }
   function startEditOrder(order) {
-    setEditingOrder({ ...order }); setEditItems((order.order_items || []).map(i => ({ ...i }))); setViewOrder(null)
+    setEditingOrder({ ...order }); setEditItems((order.order_items || []).map(i => i.product_code === CUSTOM_CAKE_CODE ? { ...i, ...parseCakeNotes(i.notes) } : { ...i })); setViewOrder(null)
     setEditPrices({}); fetchCustomerPrices(order.customer_id).then(setEditPrices)
   }
 
@@ -2074,7 +2201,9 @@ export default function Orders() {
                             ))}
                           </div>
                         )}
-                        <select style={{ ...sel, padding:'6px 10px', fontSize:12 }} value={item.product_code || ''} onChange={e => {
+                        <select style={{ ...sel, padding:'6px 10px', fontSize:12 }} value={productSelectValue(item)} onChange={e => {
+                          if (e.target.value.startsWith(CAKE_VALUE)) { pickCake(item, idx, e.target.value.slice(CAKE_VALUE.length), updateItem, products); return }
+                          if (e.target.value === CUSTOM_CAKE_CODE) return
                           const p = products.find(p => p.code === e.target.value)
                           const newPpc = PACKS_PER_CASE_MAP[e.target.value] || parseInt(p?.packs_per_case) || 6
                           const newUpp = UNITS_PER_PACK_MAP[e.target.value] || parseInt(p?.units_per_pack) || 1
@@ -2086,30 +2215,10 @@ export default function Orders() {
                           if (item.packs) updateItem(idx, 'quantity', item.packs * newUpp)
                         }}>
                           <option value="">{item.product_name || 'Select product...'}</option>
-                          {products.map(p => <option key={p.code} value={p.code}>{p.code} — {p.name}</option>)}
+                          <ProductOptions products={products} item={item} />
                         </select>
                       </div>
-                      {item.product_code === CUSTOM_CAKE_CODE && (
-                        <div style={{ display:'flex', gap:6, flexWrap:'wrap', width:'100%', marginTop:2, background:'#fff', border:'1px dashed var(--kk-peach)', borderRadius:6, padding:8 }}>
-                          <select style={{ ...sel, width:'auto', padding:'6px 8px', fontSize:11 }} value={item.cake_slab || ''} onChange={e => applyCakeOption(item, idx, 'cake_slab', e.target.value, updateItem)}>
-                            <option value="">Slab...</option>
-                            {CAKE_SLAB_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-                          </select>
-                          <select style={{ ...sel, width:'auto', padding:'6px 8px', fontSize:11 }} value={item.cake_size || ''} onChange={e => applyCakeOption(item, idx, 'cake_size', e.target.value, updateItem)}>
-                            <option value="">Size...</option>
-                            {CAKE_SIZE_OPTIONS.map(o => <option key={o} value={o}>{o}"</option>)}
-                          </select>
-                          <select style={{ ...sel, width:'auto', padding:'6px 8px', fontSize:11 }} value={item.cake_layers || ''} onChange={e => applyCakeOption(item, idx, 'cake_layers', e.target.value, updateItem)}>
-                            <option value="">Layers...</option>
-                            {CAKE_LAYER_OPTIONS.map(o => <option key={o} value={o}>{o} layers</option>)}
-                          </select>
-                          <select style={{ ...sel, width:'auto', padding:'6px 8px', fontSize:11 }} value={item.cake_frosting || ''} onChange={e => applyCakeOption(item, idx, 'cake_frosting', e.target.value, updateItem)}>
-                            <option value="">Frosting...</option>
-                            {CAKE_FROSTING_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-                          </select>
-                          <input type="text" placeholder="Anything else (message, decoration)..." value={item.cake_extra || ''} onChange={e => applyCakeOption(item, idx, 'cake_extra', e.target.value, updateItem)} style={{ ...sel, flex:1, minWidth:160, padding:'6px 8px', fontSize:11 }} />
-                        </div>
-                      )}
+                      {item.product_code === CUSTOM_CAKE_CODE && <CakeOptions item={item} idx={idx} updateFn={updateItem} sel={sel} />}
 
                       <div style={{ display:'flex', alignItems:'center', gap:6 }}>
                         {isBulk
@@ -2262,7 +2371,9 @@ export default function Orders() {
               return (
                 <div key={idx} style={{ display:'flex', gap:6, alignItems:'center', marginBottom:6, background:'var(--surface2)', padding:'8px 10px', borderRadius:6, flexWrap:'wrap' }}>
                   <div style={{ flex:3, minWidth:180 }}>
-                    <select style={{ ...sel, padding:'6px 10px', fontSize:12 }} value={item.product_code || ''} onChange={e => {
+                    <select style={{ ...sel, padding:'6px 10px', fontSize:12 }} value={productSelectValue(item)} onChange={e => {
+                      if (e.target.value.startsWith(CAKE_VALUE)) { pickCake(item, idx, e.target.value.slice(CAKE_VALUE.length), updateEditItem, products); return }
+                      if (e.target.value === CUSTOM_CAKE_CODE) return
                       const p = products.find(p => p.code === e.target.value)
                       updateEditItem(idx, 'product_code', p?.code || '')
                       updateEditItem(idx, 'product_name', p?.name || '')
@@ -2271,30 +2382,10 @@ export default function Orders() {
                       updateEditItem(idx, 'units_per_pack', UNITS_PER_PACK_MAP[p?.code] || parseInt(p?.units_per_pack) || 1)
                     }}>
                       <option value="">{item.product_name || 'Select product...'}</option>
-                      {products.map(p => <option key={p.code} value={p.code}>{p.code} — {p.name}</option>)}
+                      <ProductOptions products={products} item={item} />
                     </select>
                   </div>
-                  {item.product_code === CUSTOM_CAKE_CODE && (
-                    <div style={{ display:'flex', gap:6, flexWrap:'wrap', width:'100%', marginTop:2, background:'#fff', border:'1px dashed var(--kk-peach)', borderRadius:6, padding:8 }}>
-                      <select style={{ ...sel, width:'auto', padding:'6px 8px', fontSize:11 }} value={item.cake_slab || ''} onChange={e => applyCakeOption(item, idx, 'cake_slab', e.target.value, updateEditItem)}>
-                        <option value="">Slab...</option>
-                        {CAKE_SLAB_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-                      </select>
-                      <select style={{ ...sel, width:'auto', padding:'6px 8px', fontSize:11 }} value={item.cake_size || ''} onChange={e => applyCakeOption(item, idx, 'cake_size', e.target.value, updateEditItem)}>
-                        <option value="">Size...</option>
-                        {CAKE_SIZE_OPTIONS.map(o => <option key={o} value={o}>{o}"</option>)}
-                      </select>
-                      <select style={{ ...sel, width:'auto', padding:'6px 8px', fontSize:11 }} value={item.cake_layers || ''} onChange={e => applyCakeOption(item, idx, 'cake_layers', e.target.value, updateEditItem)}>
-                        <option value="">Layers...</option>
-                        {CAKE_LAYER_OPTIONS.map(o => <option key={o} value={o}>{o} layers</option>)}
-                      </select>
-                      <select style={{ ...sel, width:'auto', padding:'6px 8px', fontSize:11 }} value={item.cake_frosting || ''} onChange={e => applyCakeOption(item, idx, 'cake_frosting', e.target.value, updateEditItem)}>
-                        <option value="">Frosting...</option>
-                        {CAKE_FROSTING_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-                      </select>
-                      <input type="text" placeholder="Anything else (message, decoration)..." value={item.cake_extra || ''} onChange={e => applyCakeOption(item, idx, 'cake_extra', e.target.value, updateEditItem)} style={{ ...sel, flex:1, minWidth:160, padding:'6px 8px', fontSize:11 }} />
-                    </div>
-                  )}
+                  {item.product_code === CUSTOM_CAKE_CODE && <CakeOptions item={item} idx={idx} updateFn={updateEditItem} sel={sel} />}
                   <div style={{ display:'flex', alignItems:'center', gap:6 }}>
                     {isBulk
                       ? <span style={{ fontSize:10, color:'#E79B81', fontFamily:'var(--display)', letterSpacing:1, padding:'4px 8px', background:'#fff3ee', borderRadius:4 }}>UNITS</span>

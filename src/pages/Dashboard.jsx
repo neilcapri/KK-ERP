@@ -3,6 +3,7 @@ import { useAuth } from '../context/AuthContext'
 import { supabase } from '../lib/supabase'
 import { Link, useNavigate } from 'react-router-dom'
 import LabourVsProduction from '../components/LabourVsProduction'
+import { isSoldOutCake } from '../lib/cakes'
 import { loadLapsedCustomers, summarize, BUCKETS } from '../lib/lapsedCustomers'
 
 const ZONE_COLORS = {
@@ -92,7 +93,7 @@ export default function Dashboard() {
         supabase.from('customers').select('name,zone,dispatch_day').not('zone','is',null),
       ])
 
-      const fg = fgRes.data || []
+      const fg = (fgRes.data || []).filter(p => !isSoldOutCake(p))
       const rm = rmRes.data || []
       const fgOut = fg.filter(p => p.units <= 0)
       const fgLow = fg.filter(p => p.units > 0 && p.units <= p.min_stock)

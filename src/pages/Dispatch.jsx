@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
 import { AI_MODEL, replyJSON } from '../lib/aiModel'
 import { BULK_CODES } from './Orders'
+import { isWholeCake } from '../lib/cakes'
 import { ensureLatest, OUTDATED_MSG } from '../lib/versionCheck'
 
 // Pack sizes (PACK_SIZE) and the "made from another product's stock" links
@@ -852,7 +853,7 @@ export default function Dispatch() {
                 <div className="field" style={{margin:0}}><label>Invoice #</label><input type="text" value={manForm.invoice} onChange={e=>setManForm(f=>({...f,invoice:e.target.value}))} placeholder="4601" /></div>
               </div>
               <div style={{display:'grid',gridTemplateColumns:'1fr 1fr 1fr auto',gap:8,marginBottom:12,alignItems:'flex-end'}}>
-                <div className="field" style={{margin:0}}><label>Product</label><select value={manCode} onChange={e=>setManCode(e.target.value)}><option value="">Select...</option>{products.map(p=><option key={p.code} value={p.code}>{p.code}</option>)}</select></div>
+                <div className="field" style={{margin:0}}><label>Product</label><select value={manCode} onChange={e=>setManCode(e.target.value)}><option value="">Select...</option>{products.map(p=><option key={p.code} value={p.code}>{p.code}{isWholeCake(p.code) ? ' — ' + p.name : ''}</option>)}</select></div>
                 <div className="field" style={{margin:0}}><label>Qty</label><input type="number" value={manQty} onChange={e=>setManQty(e.target.value)} placeholder="0" /></div>
                 <div className="field" style={{margin:0}}><label>Type</label><select value={manType} onChange={e=>setManType(e.target.value)}><option value="pack">Pack</option><option value="bulk">Bulk</option><option value="slice">Slice</option></select></div>
                 <button className="btn btn-secondary btn-sm" style={{marginBottom:0}} onClick={() => { if(manCode&&manQty){setManLines(l=>[...l,{code:manCode,qty:parseInt(manQty),type:manType}]);setManCode('');setManQty('')} }}>+</button>

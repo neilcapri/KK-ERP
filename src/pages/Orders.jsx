@@ -5,6 +5,8 @@ import * as XLSX from 'xlsx-js-style'
 import JSZip from 'jszip'
 import { PACK_SIZE, TRAY_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
 import { AI_MODEL, replyText } from '../lib/aiModel'
+import { CUSTOM_CAKE_CODE, isBuiltCake, isWholeCake, upgradeOldCake, cakeName, cakePrice, ensureCakes, menuCode, MERGED_CAKES, productSelectValue, codeFromSelect } from '../lib/cakes'
+import CakeBuilder, { CakeOptions } from '../components/CakeBuilder'
 
 const STATUS_COLORS = { order_sheet: 'green', archived: 'purple' }
 const STATUS_LABELS = { order_sheet: 'Active', archived: 'Archived' }
@@ -23,7 +25,7 @@ const API_HEADERS = {
 // Cakes: 1 case = 4 packs
 const PACKS_PER_CASE_MAP = {
   PVBRG: 12, KCOC: 12,
-  KLRCKE: 4, KCCKE: 4, KVCKE: 4,
+  KLRCKE: 4, KCCKE: 4, KVCKE: 4, 'CK62-KN-NF-KF': 4, // last one is KVCKE's new code
   KCC: 4, KVC: 4, KLRCup: 4,
   PRMC: 4, CMC: 4, LMC: 4, TMC: 4,
 }
@@ -131,174 +133,33 @@ const BULK_MAP = {
 // products table (stock_base_code / stock_units_per_base) — see lib/productConfig.js —
 // the same single copy Dispatch.jsx reads, so the two can't drift apart.
 
-// ── Custom Cake configurator ─────────────────────────────────
-// "Custom Cake" is a single $60 product in the catalog (code CSTCK) — no
-// fixed recipe/BOM of its own. When it's picked as an order item these extra
-// dropdowns appear so the kitchen knows what to actually bake; the choices
-// get folded into that line item's own `notes` field (no schema change
-// needed) rather than stored as separate columns.
-const CUSTOM_CAKE_CODE = 'CSTCK'
-const CAKE_SLAB_OPTIONS = ['Chocolate', 'Vanilla', 'KLR']
-const CAKE_SIZE_OPTIONS = ['6', '9']
-const CAKE_LAYER_OPTIONS = ['2', '3', '4']
-const CAKE_FROSTING_OPTIONS = ['Chocolate', 'Vanilla Paleo', 'Vanilla Keto', 'Cream Cheese', 'Truffle Cream']
-// Display names — internal keys stay the same as Production.jsx so its
-// [CAKE:...] tags and WIP mappings keep working.
-const CAKE_FROSTING_LABELS = { Chocolate: 'Chocolate Ganache', 'Vanilla Paleo': 'Maple Sugar (Paleo Frosting)' }
-const frostingLabel = f => CAKE_FROSTING_LABELS[f] || f
-const CAKE_FILLING_OPTIONS = ['None', 'Strawberry Jam', 'Raspberry Jam', 'Hazelnut']
-// Named cakes — picking one pre-fills slab / filling / frosting. `frostings`
-// lists the allowed frostings; the first is the default. Keep in sync with
-// CAKE_FLAVOURS in Production.jsx.
-const CAKE_FLAVOURS = [
-  { name: 'Vanilla Strawberry',   slab: 'Vanilla',   filling: 'Strawberry Jam', frostings: ['Vanilla Paleo'] },
-  { name: 'Vanilla Raspberry',    slab: 'Vanilla',   filling: 'Raspberry Jam',  frostings: ['Vanilla Paleo'] },
-  { name: 'Chocolate Hazelnut',   slab: 'Chocolate', filling: 'Hazelnut',       frostings: ['Chocolate'] },
-  { name: 'Chocolate Raspberry',  slab: 'Chocolate', filling: 'Raspberry Jam',  frostings: ['Chocolate', 'Vanilla Paleo'] },
-  { name: 'Chocolate Strawberry', slab: 'Chocolate', filling: 'Strawberry Jam', frostings: ['Chocolate', 'Vanilla Paleo'] },
-  { name: 'Chocolate Truffle',    slab: 'Chocolate', filling: 'None',           frostings: ['Truffle Cream'] },
-]
-// Price depends on size + layers only (not slab/frosting) — kept in sync with
-// the same table in Production.jsx (CAKE_PRICE / priceForCake).
-const CAKE_PRICE = { '6-2': 15, '6-3': 20, '6-4': 30, '9-2': 20, '9-3': 30, '9-4': 40 }
-function priceForCake(size, layers) {
-  return CAKE_PRICE[size + '-' + layers] ?? (size === '9' ? 20 : 15)
+// ── Whole cakes ──────────────────────────────────────────────
+// The cake menu is in lib/cakes.js. Each choice is saved under its own
+// product code, so the slip, Dispatch and Inventory all move the right cake. A
+// message or decoration goes in the line's notes.
+const isCakeLine = code => code === CUSTOM_CAKE_CODE || isBuiltCake(code)
+
+// The product for a code. A cake nobody has made or ordered yet isn't in the
+// products table until the order is saved, so describe it from its code.
+const productFor = (products, code) => products.find(p => p.code === code)
+  || (isBuiltCake(code) ? { code, name: cakeName(code), price_per_pack: cakePrice(code), packs_per_case: 1, units_per_pack: 1, units: 0 } : undefined)
+
+// Code and name an order line is saved with (see menuCode in lib/cakes.js).
+function savedProduct(i) {
+  const code = menuCode(i.product_code)
+  return { product_code: code || null, product_name: (code !== i.product_code ? cakeName(code) : i.product_name) || '' }
 }
 
-function buildCakeNotes(item) {
-  const parts = []
-  if (item.cake_slab) parts.push(item.cake_slab + ' slab')
-  if (item.cake_size) parts.push(item.cake_size + '" size')
-  if (item.cake_layers) parts.push(item.cake_layers + ' layers')
-  if (item.cake_filling && item.cake_filling !== 'None') parts.push(item.cake_filling + ' filling')
-  if (item.cake_frosting) { const l = frostingLabel(item.cake_frosting); parts.push(/frosting/i.test(l) ? l : l + ' frosting') }
-  const head = item.cake_flavour ? item.cake_flavour + ' Cake' : 'Cake'
-  const spec = (parts.length || item.cake_flavour) ? head + (parts.length ? ' — ' + parts.join(', ') : '') : ''
-  if (!item.cake_extra) return spec
-  return spec ? spec + ' | ' + item.cake_extra : item.cake_extra
-}
-
-// Reverse of buildCakeNotes — rebuilds the cake_* fields from a saved item's
-// notes so the Edit Order dropdowns come back filled in (cake choices are only
-// stored inside `notes`). Handles notes saved before flavours/fillings existed.
-function parseCakeNotes(notes) {
-  const out = {}
-  if (!notes) return out
-  const m = /^(?:Custom Cake(?: \(([^)]+)\))?|(.*?) ?Cake)(?: — ([^|]*))?(?: \| ([\s\S]*))?$/.exec(notes)
-  const flavour = m && (m[1] || m[2])
-  if (!m || (m[2] && !CAKE_FLAVOURS.some(f => f.name === m[2]))) { out.cake_extra = notes; return out }
-  if (flavour) out.cake_flavour = flavour
-  m[1] = m[3]; m[3] = m[4]
-  if (m[3]) out.cake_extra = m[3]
-  const labelToKey = Object.fromEntries(CAKE_FROSTING_OPTIONS.map(k => [frostingLabel(k), k]))
-  ;(m[1] || '').split(',').map(x => x.trim()).filter(Boolean).forEach(part => {
-    if (labelToKey[part]) out.cake_frosting = labelToKey[part]
-    else if (part.endsWith(' slab')) out.cake_slab = part.slice(0, -5)
-    else if (part.endsWith('" size')) out.cake_size = part.slice(0, -6)
-    else if (part.endsWith(' layers')) out.cake_layers = part.slice(0, -7)
-    else if (part.endsWith(' filling')) out.cake_filling = part.slice(0, -8)
-    else if (part.endsWith(' frosting')) { const f = part.slice(0, -9); out.cake_frosting = labelToKey[f] || f }
-  })
-  if (out.cake_slab && !out.cake_filling) out.cake_filling = 'None'
-  return out
-}
-
-// Sets one cake-option field on the item, rebuilds its `notes` string from the
-// merged selections, and — when size or layers changed — reprices the line
-// item to match (price_per_pack is what order totals/value actually use).
-// Used by both the New Order and Edit Order modals (they pass their own
-// updateItem/updateEditItem as updateFn).
-function applyCakeOption(item, idx, field, val, updateFn) {
-  let changes = { [field]: val }
-  if (field === 'cake_flavour') {
-    const f = CAKE_FLAVOURS.find(x => x.name === val)
-    if (f) changes = { cake_flavour: f.name, cake_slab: f.slab, cake_filling: f.filling, cake_frosting: f.frostings[0] }
-  } else if (field === 'cake_slab' || field === 'cake_filling') {
-    // Changing slab/filling by hand means it's no longer the named cake
-    const f = CAKE_FLAVOURS.find(x => x.name === item.cake_flavour)
-    if (f && f[field === 'cake_slab' ? 'slab' : 'filling'] !== val) changes.cake_flavour = ''
-  }
-  const merged = { ...item, ...changes }
-  Object.entries(changes).forEach(([k, v]) => updateFn(idx, k, v))
-  updateFn(idx, 'notes', buildCakeNotes(merged))
-  if (('cake_size' in changes || 'cake_layers' in changes) && merged.cake_size && merged.cake_layers) {
-    updateFn(idx, 'price_per_pack', priceForCake(merged.cake_size, merged.cake_layers))
-  }
-}
-
-// Picking one of the named cakes from the product dropdown. Every cake is
-// saved under the CSTCK product so Production / inventory / costing are
-// unchanged; the cake name goes in product_name and the line's notes.
-function pickCake(item, idx, name, updateFn, products) {
-  const f = CAKE_FLAVOURS.find(x => x.name === name); if (!f) return
-  const p = products.find(x => x.code === CUSTOM_CAKE_CODE)
-  const size = item.product_code === CUSTOM_CAKE_CODE && item.cake_size ? item.cake_size : '6'
-  const layers = item.product_code === CUSTOM_CAKE_CODE && item.cake_layers ? item.cake_layers : '2'
-  const changes = {
-    product_code: CUSTOM_CAKE_CODE, product_name: f.name + ' Cake',
-    cake_flavour: f.name, cake_slab: f.slab, cake_filling: f.filling,
-    cake_frosting: f.frostings.includes(item.cake_frosting) ? item.cake_frosting : f.frostings[0],
-    cake_size: size, cake_layers: layers, price_per_pack: priceForCake(size, layers),
-    packs_per_case: parseInt(p?.packs_per_case) || 1, units_per_pack: 1,
-  }
-  Object.entries(changes).forEach(([k, v]) => updateFn(idx, k, v))
-  if (item.packs) updateFn(idx, 'quantity', item.packs)
-  updateFn(idx, 'notes', buildCakeNotes({ ...item, ...changes }))
-}
-const CAKE_VALUE = 'CAKE:'
-const productSelectValue = item => item.product_code === CUSTOM_CAKE_CODE
-  ? (item.cake_flavour ? CAKE_VALUE + item.cake_flavour : CUSTOM_CAKE_CODE)
-  : (item.product_code || '')
-// Product dropdown options: regular products (Custom Cake hidden) + the cakes.
 function ProductOptions({ products, item }) {
   return (<>
-    {products.filter(p => p.code !== CUSTOM_CAKE_CODE).map(p => <option key={p.code} value={p.code}>{p.code} — {p.name}</option>)}
-    <optgroup label="Cakes">
-      {CAKE_FLAVOURS.map(f => <option key={f.name} value={CAKE_VALUE + f.name}>{f.name} Cake</option>)}
-    </optgroup>
-    {item.product_code === CUSTOM_CAKE_CODE && !item.cake_flavour && <option value={CUSTOM_CAKE_CODE}>{item.product_name || 'Custom Cake'} (older order)</option>}
+    {products.filter(p => !isCakeLine(p.code) && !MERGED_CAKES[p.code]).map(p => <option key={p.code} value={p.code}>{p.code} — {p.name}</option>)}
+    <CakeOptions />
+    {item.product_code === CUSTOM_CAKE_CODE && <option value={CUSTOM_CAKE_CODE}>{item.product_name || 'Custom Cake'} (older order)</option>}
   </>)
 }
 
-// Cake option picker shown under a Custom Cake line (New + Edit Order modals).
-function CakeOptions({ item, idx, updateFn, sel }) {
-  const s = { ...sel, width:'auto', padding:'6px 8px', fontSize:11 }
-  const flav = CAKE_FLAVOURS.find(x => x.name === item.cake_flavour)
-  const frostings = flav ? flav.frostings : CAKE_FROSTING_OPTIONS
-  const set = (field) => e => applyCakeOption(item, idx, field, e.target.value, updateFn)
-  return (
-    <div style={{ display:'flex', gap:6, flexWrap:'wrap', width:'100%', marginTop:2, background:'#fff', border:'1px dashed var(--kk-peach)', borderRadius:6, padding:8 }}>
-      {flav ? (
-        <span style={{ fontSize:11, color:'var(--ink2)', alignSelf:'center', marginRight:4 }}>
-          {flav.slab} slab{flav.filling !== 'None' ? ' · ' + flav.filling : ''}
-        </span>
-      ) : (<>
-        <select style={s} value={item.cake_slab || ''} onChange={set('cake_slab')}>
-          <option value="">Slab...</option>
-          {CAKE_SLAB_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-        </select>
-        <select style={s} value={item.cake_filling || ''} onChange={set('cake_filling')}>
-          <option value="">Filling...</option>
-          {CAKE_FILLING_OPTIONS.map(o => <option key={o} value={o}>{o === 'None' ? 'No filling' : o}</option>)}
-        </select>
-      </>)}
-      <select style={s} value={item.cake_size || ''} onChange={set('cake_size')}>
-        <option value="">Size...</option>
-        {CAKE_SIZE_OPTIONS.map(o => <option key={o} value={o}>{o}"</option>)}
-      </select>
-      <select style={s} value={item.cake_layers || ''} onChange={set('cake_layers')}>
-        <option value="">Layers...</option>
-        {CAKE_LAYER_OPTIONS.map(o => <option key={o} value={o}>{o} layers</option>)}
-      </select>
-      {frostings.length === 1 && flav
-        ? <span style={{ fontSize:11, color:'var(--ink2)', alignSelf:'center' }}>· {frostingLabel(frostings[0])}</span>
-        : <select style={s} value={item.cake_frosting || ''} onChange={set('cake_frosting')}>
-            <option value="">Frosting...</option>
-            {frostings.map(o => <option key={o} value={o}>{frostingLabel(o)}</option>)}
-          </select>}
-      <input type="text" placeholder="Anything else (message, decoration)..." value={item.cake_extra || ''} onChange={set('cake_extra')} style={{ ...s, flex:1, minWidth:160 }} />
-    </div>
-  )
+function CakeMessage({ item, idx, updateFn, sel }) {
+  return <input type="text" placeholder="Message or decoration (optional)..." value={item.notes || ''} onChange={e => updateFn(idx, 'notes', e.target.value)} style={{ ...sel, width:'100%', padding:'6px 8px', fontSize:11 }} />
 }
 
 const S = {
@@ -453,20 +314,40 @@ function getItemPacks(item) {
   return Math.round((item.quantity || 0) / Math.max(1, upp))
 }
 
-function buildRetailSheet(wb, orders, includePricing, weekLabel) {
+const RETAIL_CAT_GROUPS = [[2,'MUFFINS'],[4,'NATURES PRIVATE LABEL'],[3,'WHOLE CAKES'],[5,'BREAD & LOAVES'],[2,'DOUGHNUTS'],[4,'CAKE SLICES'],[4,'COOKIES - PALEO'],[5,'COOKIES - KETO'],[5,'BROWNIE & BARS'],[4,'MINI CAKES'],[4,'CAKE CUPS'],[6,'HOLIDAY EDITION'],[3,'2-PACKS']]
+
+// Columns for the two retail-style order sheets (Excel and browser view):
+// 'retail' is the regular product list, 'cakes' is the Whole Cakes tab. Cake
+// orders from before each cake had its own code are counted under the
+// right cake; any whose notes can't be read get an "Other Cake" column.
+const isCakesSheetNeeded = orders => orders.some(o => (o.order_items || []).some(i => isWholeCake(i.product_code)))
+function retailLayout(ordersInput, sheet) {
+  const orders = ordersInput.map(o => ({ ...o, order_items: (o.order_items || []).map(upgradeOldCake) }))
+  if (sheet !== 'cakes') return { orders, cols: RETAIL_COLS, catGroups: RETAIL_CAT_GROUPS }
+  // One column per cake that is actually on these orders
+  const names = {}
+  orders.forEach(o => o.order_items.forEach(i => {
+    if (isWholeCake(i.product_code)) names[i.product_code] = i.product_code === CUSTOM_CAKE_CODE ? 'Other Cake (see order)' : isBuiltCake(i.product_code) ? cakeName(i.product_code) : i.product_name
+  }))
+  const cols = Object.entries(names).map(([code, name]) => ({ code, name }))
+    .sort((a, b) => (a.code === CUSTOM_CAKE_CODE) - (b.code === CUSTOM_CAKE_CODE) || a.name.localeCompare(b.name))
+  return { orders, cols, catGroups: [[cols.length, 'WHOLE CAKES']] }
+}
+
+function buildRetailSheet(wb, ordersInput, includePricing, weekLabel, sheet = 'retail') {
+  const { cols, catGroups, orders } = retailLayout(ordersInput, sheet)
   const ws = XLSX.utils.aoa_to_sheet([])
-  const title = 'KONSCIOUS KITCHEN — ORDER SHEET' + (weekLabel ? ' — ' + weekLabel : '')
-  const numCols = RETAIL_COLS.length + 1 + (includePricing ? 1 : 0) + 1 // +1 store, +1 notes (always)
+  const title = 'KONSCIOUS KITCHEN — ' + (sheet === 'cakes' ? 'WHOLE CAKES' : 'ORDER SHEET') + (weekLabel ? ' — ' + weekLabel : '')
+  const numCols = cols.length + 1 + (includePricing ? 1 : 0) + 1 // +1 store, +1 notes (always)
   const notesColIdx = numCols - 1
   const rows = []
   const titleRow = [title]; for (let i = 1; i < numCols; i++) titleRow.push(''); rows.push(titleRow)
-  const catGroups = [[2,'MUFFINS'],[4,'NATURES PRIVATE LABEL'],[3,'WHOLE CAKES'],[5,'BREAD & LOAVES'],[2,'DOUGHNUTS'],[4,'CAKE SLICES'],[4,'COOKIES - PALEO'],[5,'COOKIES - KETO'],[5,'BROWNIE & BARS'],[4,'MINI CAKES'],[4,'CAKE CUPS'],[6,'HOLIDAY EDITION'],[3,'2-PACKS']]
   const catRow = ['']
   for (const [count, label] of catGroups) { catRow.push(label); for (let i = 1; i < count; i++) catRow.push('') }
   if (includePricing) catRow.push('')
   catRow.push(''); rows.push(catRow)
   const headerRow = ['Store']
-  for (const col of RETAIL_COLS) headerRow.push(col.name + '\n(' + col.code + ')')
+  for (const col of cols) headerRow.push(col.name + '\n(' + col.code + ')')
   if (includePricing) headerRow.push('ORDER VALUE ($)')
   headerRow.push('NOTES'); rows.push(headerRow)
   const byDay = {}
@@ -496,7 +377,7 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
       }
       const storeLabel = order.customer_name + (order.po_number ? '  (PO: ' + order.po_number + ')' : '')
       const storeRow = [storeLabel]; let rowTotal = 0
-      for (const col of RETAIL_COLS) {
+      for (const col of cols) {
         const packs = packsMap[col.code]
         storeRow.push(packs || null)
         if (packs && priceMap[col.code]) rowTotal += packs * priceMap[col.code]
@@ -508,7 +389,7 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
       storeRow.push(order.notes || null)
       storeRowIdxs.add(rows.length); rows.push(storeRow)
     }
-    const colTotals = new Array(RETAIL_COLS.length).fill(0); let grandTotal = 0
+    const colTotals = new Array(cols.length).fill(0); let grandTotal = 0
     for (const order of dayOrders) {
       const packsMap = {}, priceMap = {}
       for (const item of (order.order_items || [])) {
@@ -517,7 +398,7 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
         packsMap[item.product_code] = (packsMap[item.product_code] || 0) + packs
         priceMap[item.product_code] = item.price_per_pack || 0
       }
-      RETAIL_COLS.forEach((col, ci) => {
+      cols.forEach((col, ci) => {
         const packs = packsMap[col.code] || 0
         colTotals[ci] += packs
         if (packs && priceMap[col.code]) grandTotal += packs * priceMap[col.code]
@@ -528,7 +409,7 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
     totalRow.push('')
     totalRowIdxs.add(rows.length); rows.push(totalRow); rows.push([])
   }
-  const grandColTotals = new Array(RETAIL_COLS.length).fill(0); let grandOrderTotal = 0
+  const grandColTotals = new Array(cols.length).fill(0); let grandOrderTotal = 0
   for (const order of orders) {
     const packsMap = {}, priceMap = {}
     for (const item of (order.order_items || [])) {
@@ -537,7 +418,7 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
       packsMap[item.product_code] = (packsMap[item.product_code] || 0) + packs
       priceMap[item.product_code] = item.price_per_pack || 0
     }
-    RETAIL_COLS.forEach((col, ci) => {
+    cols.forEach((col, ci) => {
       const packs = packsMap[col.code] || 0
       grandColTotals[ci] += packs
       if (packs && priceMap[col.code]) grandOrderTotal += packs * priceMap[col.code]
@@ -550,8 +431,8 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
 
   // Row: Total Units (packs × units_per_pack)
   const totalUnitsRow = ['TOTAL UNITS']
-  RETAIL_COLS.forEach(col => {
-    const packs = grandColTotals[RETAIL_COLS.indexOf(col)] || 0
+  cols.forEach(col => {
+    const packs = grandColTotals[cols.indexOf(col)] || 0
     const upp = UNITS_PER_PACK_MAP[col.code] || 1
     totalUnitsRow.push(packs > 0 ? packs * upp : null)
   })
@@ -561,8 +442,8 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
 
   // Row: Trays to Make (total units / tray_yield, rounded up — only for products with tray yield)
   const traysRow = ['TRAYS TO MAKE']
-  RETAIL_COLS.forEach(col => {
-    const packs = grandColTotals[RETAIL_COLS.indexOf(col)] || 0
+  cols.forEach(col => {
+    const packs = grandColTotals[cols.indexOf(col)] || 0
     const upp = UNITS_PER_PACK_MAP[col.code] || 1
     const totalUnits = packs * upp
     const trayYield = TRAY_YIELD_MAP[col.code]
@@ -579,9 +460,9 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
   // Column widths per KK Order Sheet Formatting Reference (exact Excel widths).
   const colWidths = [{ width: 70.83 }]
   const perColWidths = [29,28,27,24,29,13,13,33,28,27,24,25,28,25,25,29,13,28,25,32,28,32,33,32,33,38,25,26,27,22,25,22,27,28,13,13,13,13,34,28,13,28,13,28,13,13,13,13]
-  for (let i = 0; i < RETAIL_COLS.length; i++) {
-    const ref = RETAIL_REF_WIDTHS[RETAIL_COLS[i].code]
-    colWidths.push(ref ? { width: ref } : { wch: perColWidths[i] || 13 })
+  for (let i = 0; i < cols.length; i++) {
+    const ref = RETAIL_REF_WIDTHS[cols[i].code]
+    colWidths.push(ref ? { width: ref } : { wch: sheet === 'cakes' ? 24 : perColWidths[i] || 13 })
   }
   if (includePricing) colWidths.push({ width: 14.00 }) // BA — Order Value, 84 px
   colWidths.push({ width: 33.33 }) // BB — Notes, 200 px
@@ -603,7 +484,7 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
     setFont(XLSX.utils.encode_cell({ r, c: 0 }), 24)
     // Day TOTAL rows — product quantities at 30, same as the order rows
     if (totalRowIdxs.has(r)) {
-      for (let c = 1; c <= RETAIL_COLS.length; c++) {
+      for (let c = 1; c <= cols.length; c++) {
         const addr = XLSX.utils.encode_cell({ r, c })
         if (ws[addr] && ws[addr].v) setFont(addr, 30)
       }
@@ -617,13 +498,13 @@ function buildRetailSheet(wb, orders, includePricing, weekLabel) {
       const lines = Math.max(1, Math.ceil(String(nameCell.v || '').length / 28))
       ws['!rows'][r] = { hpt: Math.max(61, lines * 31 + 8) }
     }
-    for (let c = 1; c <= RETAIL_COLS.length; c++) {
+    for (let c = 1; c <= cols.length; c++) {
       if (c === orderValueColIdx || c === notesColIdx) continue
       const addr = XLSX.utils.encode_cell({ r, c })
       if (ws[addr] && ws[addr].v) setFont(addr, 30)
     }
   }
-  XLSX.utils.book_append_sheet(wb, ws, 'Retail Packs')
+  XLSX.utils.book_append_sheet(wb, ws, sheet === 'cakes' ? 'Whole Cakes' : 'Retail Packs')
 }
 
 function buildBulkSheet(wb, orders, weekLabel, includePricing) {
@@ -1117,13 +998,13 @@ async function printPackingListHTML(ordersInput) {
 // ── "View in Browser" HTML versions of the order sheet ──────
 // Mirrors buildRetailSheet / buildBulkSheet above, but renders HTML tables
 // in a new tab instead of writing an .xlsx file.
-function buildRetailHTML(orders, includePricing, weekLabel) {
-  const catGroups = [[2,'MUFFINS'],[4,'NATURES PRIVATE LABEL'],[3,'WHOLE CAKES'],[5,'BREAD & LOAVES'],[2,'DOUGHNUTS'],[4,'CAKE SLICES'],[4,'COOKIES - PALEO'],[5,'COOKIES - KETO'],[5,'BROWNIE & BARS'],[4,'MINI CAKES'],[4,'CAKE CUPS'],[6,'HOLIDAY EDITION'],[3,'2-PACKS']]
+function buildRetailHTML(ordersInput, includePricing, weekLabel, sheet = 'retail') {
+  const { cols, catGroups, orders } = retailLayout(ordersInput, sheet)
   const catCells = catGroups.map(([count, label]) => '<th colspan="' + count + '" class="cat">' + escapeHtmlPL(label) + '</th>').join('')
-  let colCells = RETAIL_COLS.map(c => '<th>' + escapeHtmlPL(c.name) + '<br><span class="code">(' + escapeHtmlPL(c.code) + ')</span></th>').join('')
+  let colCells = cols.map(c => '<th>' + escapeHtmlPL(c.name) + '<br><span class="code">(' + escapeHtmlPL(c.code) + ')</span></th>').join('')
   if (includePricing) colCells += '<th>ORDER VALUE ($)</th>'
   colCells += '<th class="notes-head">NOTES</th>'
-  const numCols = RETAIL_COLS.length + 1 + (includePricing ? 1 : 0) + 1
+  const numCols = cols.length + 1 + (includePricing ? 1 : 0) + 1
 
   const byDay = {}
   for (const o of orders) { const day = o.delivery_day || 'Unscheduled'; if (!byDay[day]) byDay[day] = []; byDay[day].push(o) }
@@ -1136,7 +1017,7 @@ function buildRetailHTML(orders, includePricing, weekLabel) {
     const dayLabel = day === 'Unscheduled' ? 'UNSCHEDULED / NO PACKING DAY SET' : day.toUpperCase()
     bodyRows += '<tr class="day-row"><td colspan="' + numCols + '">' + escapeHtmlPL(dayLabel) + '</td></tr>'
 
-    const colTotals = new Array(RETAIL_COLS.length).fill(0)
+    const colTotals = new Array(cols.length).fill(0)
     let dayValueTotal = 0
     for (const order of dayOrders) {
       const items = order.order_items || []
@@ -1147,11 +1028,11 @@ function buildRetailHTML(orders, includePricing, weekLabel) {
         packsMap[item.product_code] = (packsMap[item.product_code] || 0) + packs
         priceMap[item.product_code] = item.price_per_pack || 0
       }
-      const hasRetailItems = RETAIL_COLS.some(col => packsMap[col.code])
+      const hasRetailItems = cols.some(col => packsMap[col.code])
       if (!hasRetailItems) continue
       let rowTotal = 0
       let rowCells = '<td class="store">' + escapeHtmlPL(order.customer_name) + (order.po_number ? ' <span class="po">(PO: ' + escapeHtmlPL(order.po_number) + ')</span>' : '') + '</td>'
-      RETAIL_COLS.forEach((col, i) => {
+      cols.forEach((col, i) => {
         const packs = packsMap[col.code]
         if (packs) { colTotals[i] += packs; if (priceMap[col.code]) rowTotal += packs * priceMap[col.code] }
         rowCells += '<td>' + (packs || '') + '</td>'
@@ -1169,7 +1050,7 @@ function buildRetailHTML(orders, includePricing, weekLabel) {
   }
 
   // Grand totals across ALL orders (not just per day)
-  const grandColTotals = new Array(RETAIL_COLS.length).fill(0)
+  const grandColTotals = new Array(cols.length).fill(0)
   let grandOrderTotal = 0
   for (const order of orders) {
     const packsMap = {}, priceMap = {}
@@ -1179,7 +1060,7 @@ function buildRetailHTML(orders, includePricing, weekLabel) {
       packsMap[item.product_code] = (packsMap[item.product_code] || 0) + packs
       priceMap[item.product_code] = item.price_per_pack || 0
     }
-    RETAIL_COLS.forEach((col, ci) => {
+    cols.forEach((col, ci) => {
       const packs = packsMap[col.code] || 0
       grandColTotals[ci] += packs
       if (packs && priceMap[col.code]) grandOrderTotal += packs * priceMap[col.code]
@@ -1192,7 +1073,7 @@ function buildRetailHTML(orders, includePricing, weekLabel) {
   bodyRows += '<tr class="grand-row">' + grandCells + '</tr>'
 
   let unitsCells = '<td class="units-label">TOTAL UNITS</td>'
-  RETAIL_COLS.forEach((col, ci) => {
+  cols.forEach((col, ci) => {
     const packs = grandColTotals[ci] || 0
     const upp = UNITS_PER_PACK_MAP[col.code] || 1
     unitsCells += '<td>' + (packs > 0 ? packs * upp : '') + '</td>'
@@ -1202,7 +1083,7 @@ function buildRetailHTML(orders, includePricing, weekLabel) {
   bodyRows += '<tr class="units-row">' + unitsCells + '</tr>'
 
   let traysCells = '<td class="trays-label">TRAYS TO MAKE</td>'
-  RETAIL_COLS.forEach((col, ci) => {
+  cols.forEach((col, ci) => {
     const packs = grandColTotals[ci] || 0
     const upp = UNITS_PER_PACK_MAP[col.code] || 1
     const totalUnits = packs * upp
@@ -1213,7 +1094,7 @@ function buildRetailHTML(orders, includePricing, weekLabel) {
   traysCells += '<td></td>'
   bodyRows += '<tr class="trays-row">' + traysCells + '</tr>'
 
-  return '<h1>KONSCIOUS KITCHEN — ORDER SHEET' + (weekLabel ? ' — ' + escapeHtmlPL(weekLabel) : '') + '</h1>' +
+  return '<h1>KONSCIOUS KITCHEN — ' + (sheet === 'cakes' ? 'WHOLE CAKES' : 'ORDER SHEET') + (weekLabel ? ' — ' + escapeHtmlPL(weekLabel) : '') + '</h1>' +
     '<table class="ordersheet"><thead>' +
     '<tr><th class="store-head"></th>' + catCells + '</tr>' +
     '<tr><th>Store</th>' + colCells + '</tr>' +
@@ -1318,7 +1199,7 @@ function buildOrderSheetPage(orders, includePricing, weekLabel) {
   ].join('\n')
   return '<!DOCTYPE html><html><head><meta charset="utf-8" /><title>KK Order Sheet — ' + escapeHtmlPL(weekLabel) + '</title><style>' + css + '</style></head><body>' +
     '<div class="print-bar"><button onclick="window.print()">🖨️ Print / Save as PDF</button></div>' +
-    retailHTML + bulkHTML +
+    retailHTML + (isCakesSheetNeeded(orders) ? buildRetailHTML(orders, includePricing, weekLabel, 'cakes') : '') + bulkHTML +
     '</body></html>'
 }
 
@@ -1563,7 +1444,7 @@ export default function Orders() {
     const [o, c, p] = await Promise.all([
       supabase.from('orders').select('*, order_items(*)').order('created_at', { ascending: false }).limit(200),
       supabase.from('customers').select('*').order('name'),
-      supabase.from('products').select('code,name,category,price_per_pack,units_per_case,packs_per_case,units_per_pack').not('code','like','WIP%').order('code'),
+      supabase.from('products').select('code,name,category,price_per_pack,units_per_case,packs_per_case,units_per_pack,units').not('code','like','WIP%').order('code'),
     ])
     setOrders(o.data || []); setCustomers(c.data || []); setProducts(p.data || []); setLoading(false)
   }
@@ -1589,9 +1470,9 @@ export default function Orders() {
     custPricesRef.current = map
     setCustPrices(map)
     // Re-price lines already on the form (e.g. PO read before the customer
-    // was picked). Cake lines keep their size-based price.
+    // was picked). Old shared-code cake lines keep their size-based price.
     setOrderItems(prev => prev.map(i => {
-      if (!i.product_code || i.cake_size) return i
+      if (!i.product_code || i.product_code === CUSTOM_CAKE_CODE) return i
       const p = products.find(x => x.code === i.product_code)
       return p ? { ...i, price_per_pack: priceFor(p, map) } : i
     }))
@@ -1625,7 +1506,8 @@ export default function Orders() {
       let itemType = (orderMode === 'bulk' || aiBulk) ? 'bulk' : 'pack'
       if (itemType === 'bulk') { productCode = BULK_MAP[i.product_code] || i.product_code }
 
-      const p = products.find(p => p.code === productCode)
+      productCode = MERGED_CAKES[productCode] || productCode
+      const p = productFor(products, productCode)
       const isNatures = form.customer_name.toLowerCase().includes('natures emporium') || form.customer_name.toLowerCase().includes('nature emporium')
       const ppc = (isNatures && itemType === 'bulk' && NATURES_BULK_CASE_MAP[productCode])
         ? NATURES_BULK_CASE_MAP[productCode]
@@ -1687,8 +1569,9 @@ export default function Orders() {
     setAiLoading(false)
   }
 
-  function handleUnmatchedSelect(idx, code) {
-    const p = products.find(p => p.code === code); if (!p) return
+  function handleUnmatchedSelect(idx, picked) {
+    const code = MERGED_CAKES[picked] || picked
+    const p = productFor(products, code); if (!p) return
     const ppc = PACKS_PER_CASE_MAP[code] || parseInt(p?.packs_per_case) || 6
     const upp = UNITS_PER_PACK_MAP[code] || parseInt(p?.units_per_pack) || 1
     const qty = unmatchedItems[idx].quantity || 1
@@ -1698,6 +1581,18 @@ export default function Orders() {
   }
 
   function updateItem(idx, field, val) { setOrderItems(prev => prev.map((item, i) => i === idx ? { ...item, [field]: val } : item)) }
+  // Points an order line at a product and fills in everything that follows from it.
+  function lineFor(item, code, prices) {
+    const p = productFor(products, code)
+    const upp = UNITS_PER_PACK_MAP[code] || parseInt(p?.units_per_pack) || 1
+    return {
+      ...item, product_code: p?.code || '', product_name: p?.name || '', price_per_pack: priceFor(p, prices),
+      packs_per_case: PACKS_PER_CASE_MAP[code] || parseInt(p?.packs_per_case) || 6, units_per_pack: upp,
+      ...(item.packs ? { quantity: item.packs * upp } : {}),
+    }
+  }
+  function setLineProduct(idx, code) { setOrderItems(prev => prev.map((item, i) => i === idx ? lineFor(item, code) : item)) }
+  function setEditLineProduct(idx, code) { setEditItems(prev => prev.map((item, i) => i === idx ? lineFor(item, code, editPrices) : item)) }
   function removeItem(idx) { setOrderItems(prev => prev.filter((_, i) => i !== idx)) }
 
   function addManualItem() {
@@ -1716,7 +1611,7 @@ export default function Orders() {
     setEditItems(prev => [...prev, { product_code: '', product_name: '', input_mode: 'packs', item_type: 'pack', packs: 1, cases: null, quantity: 1, packs_per_case: 6, units_per_pack: 1, price_per_pack: 0, notes: '', isNew: true }])
   }
   function startEditOrder(order) {
-    setEditingOrder({ ...order }); setEditItems((order.order_items || []).map(i => i.product_code === CUSTOM_CAKE_CODE ? { ...i, ...parseCakeNotes(i.notes) } : { ...i })); setViewOrder(null)
+    setEditingOrder({ ...order }); setEditItems((order.order_items || []).map(i => ({ ...upgradeOldCake(i) }))); setViewOrder(null)
     setEditPrices({}); fetchCustomerPrices(order.customer_id).then(setEditPrices)
   }
 
@@ -1724,6 +1619,7 @@ export default function Orders() {
     if (editItems.length === 0) { alert('Please add at least one product'); return }
     setEditSaving(true)
     try {
+      await ensureCakes(editItems.map(i => menuCode(i.product_code))) // before anything is changed
       const total = editItems.reduce((sum, i) => {
         const isBulkE = i.item_type === 'bulk' || (i.packs === null && i.cases === null)
         const value = isBulkE
@@ -1738,7 +1634,7 @@ export default function Orders() {
         const upp = i.units_per_pack || UNITS_PER_PACK_MAP[i.product_code] || 1
         const ppc = i.packs_per_case || PACKS_PER_CASE_MAP[i.product_code] || 6
         const packs = isBulk ? null : (i.packs ? parseFloat(i.packs) : Math.round((i.quantity || 0) / Math.max(1, upp)))
-        return { order_id: editingOrder.id, product_code: i.product_code || null, product_name: i.product_name || '', packs, cases: null, quantity: parseFloat(i.quantity || 0), packs_per_case: ppc, units_per_pack: upp, price_per_pack: parseFloat(i.price_per_pack || 0), notes: i.notes || null }
+        return { order_id: editingOrder.id, ...savedProduct(i), packs, cases: null, quantity: parseFloat(i.quantity || 0), packs_per_case: ppc, units_per_pack: upp, price_per_pack: parseFloat(i.price_per_pack || 0), notes: i.notes || null }
       })
       const { error: editItemsError } = await supabase.from('order_items').insert(editItemsToInsert)
       if (editItemsError) throw new Error('Items save failed: ' + editItemsError.message)
@@ -1752,6 +1648,7 @@ export default function Orders() {
     if (orderItems.length === 0) { alert('Please add at least one product'); return }
     setSaving(true)
     try {
+      await ensureCakes(orderItems.map(i => menuCode(i.product_code))) // before anything is saved
       let attachment_url = null
       if (form.attachment) {
         const ext = form.attachment.name.split('.').pop()
@@ -1792,8 +1689,7 @@ export default function Orders() {
         }
         return {
           order_id: order.id,
-          product_code: i.product_code || null,
-          product_name: i.product_name || '',
+          ...savedProduct(i),
           packs: packs,
           cases: null,
           quantity: Math.max(isBulk ? 1 : 0, parseFloat(i.quantity || 0)),
@@ -1901,10 +1797,12 @@ export default function Orders() {
       if (!sheetOrders.length) { alert('No active orders for ' + (exportWeek === 'next' ? 'next' : 'this') + ' week.'); setExportLoading(false); return }
       const weekLabel = getWeekLabel(offset); const wb = XLSX.utils.book_new()
       buildRetailSheet(wb, sheetOrders, includePricing, weekLabel)
+      if (isCakesSheetNeeded(sheetOrders)) buildRetailSheet(wb, sheetOrders, includePricing, weekLabel, 'cakes')
       buildBulkSheet(wb, sheetOrders, weekLabel, includePricing)
       const suffix = includePricing ? 'FULL' : 'TEAM'
       await writeWorkbookWithFreeze(wb, 'KK_Order_Sheet_' + weekLabel.replace(/[^a-zA-Z0-9]/g, '_') + '_' + suffix + '.xlsx', {
         'Retail Packs': { xSplit: 0, ySplit: 3, topLeftCell: 'A4' },
+        'Whole Cakes': { xSplit: 0, ySplit: 3, topLeftCell: 'A4' },
         'Bulk Orders': { xSplit: 0, ySplit: 3, topLeftCell: 'A4' },
       })
     } catch(err) { alert('Export failed: ' + err.message) }
@@ -2201,24 +2099,13 @@ export default function Orders() {
                             ))}
                           </div>
                         )}
-                        <select style={{ ...sel, padding:'6px 10px', fontSize:12 }} value={productSelectValue(item)} onChange={e => {
-                          if (e.target.value.startsWith(CAKE_VALUE)) { pickCake(item, idx, e.target.value.slice(CAKE_VALUE.length), updateItem, products); return }
-                          if (e.target.value === CUSTOM_CAKE_CODE) return
-                          const p = products.find(p => p.code === e.target.value)
-                          const newPpc = PACKS_PER_CASE_MAP[e.target.value] || parseInt(p?.packs_per_case) || 6
-                          const newUpp = UNITS_PER_PACK_MAP[e.target.value] || parseInt(p?.units_per_pack) || 1
-                          updateItem(idx, 'product_code', p?.code || '')
-                          updateItem(idx, 'product_name', p?.name || '')
-                          updateItem(idx, 'price_per_pack', priceFor(p))
-                          updateItem(idx, 'packs_per_case', newPpc)
-                          updateItem(idx, 'units_per_pack', newUpp)
-                          if (item.packs) updateItem(idx, 'quantity', item.packs * newUpp)
-                        }}>
+                        <select style={{ ...sel, padding:'6px 10px', fontSize:12 }} value={productSelectValue(item.product_code)} onChange={e => { if (e.target.value !== CUSTOM_CAKE_CODE) setLineProduct(idx, codeFromSelect(e.target.value, item.product_code)) }}>
                           <option value="">{item.product_name || 'Select product...'}</option>
                           <ProductOptions products={products} item={item} />
                         </select>
                       </div>
-                      {item.product_code === CUSTOM_CAKE_CODE && <CakeOptions item={item} idx={idx} updateFn={updateItem} sel={sel} />}
+                      {isBuiltCake(item.product_code) && <CakeBuilder code={item.product_code} onChange={code => setLineProduct(idx, code)} stock={productFor(products, item.product_code).units} />}
+                      {isCakeLine(item.product_code) && <CakeMessage item={item} idx={idx} updateFn={updateItem} sel={sel} />}
 
                       <div style={{ display:'flex', alignItems:'center', gap:6 }}>
                         {isBulk
@@ -2371,21 +2258,13 @@ export default function Orders() {
               return (
                 <div key={idx} style={{ display:'flex', gap:6, alignItems:'center', marginBottom:6, background:'var(--surface2)', padding:'8px 10px', borderRadius:6, flexWrap:'wrap' }}>
                   <div style={{ flex:3, minWidth:180 }}>
-                    <select style={{ ...sel, padding:'6px 10px', fontSize:12 }} value={productSelectValue(item)} onChange={e => {
-                      if (e.target.value.startsWith(CAKE_VALUE)) { pickCake(item, idx, e.target.value.slice(CAKE_VALUE.length), updateEditItem, products); return }
-                      if (e.target.value === CUSTOM_CAKE_CODE) return
-                      const p = products.find(p => p.code === e.target.value)
-                      updateEditItem(idx, 'product_code', p?.code || '')
-                      updateEditItem(idx, 'product_name', p?.name || '')
-                      updateEditItem(idx, 'price_per_pack', priceFor(p, editPrices))
-                      updateEditItem(idx, 'packs_per_case', PACKS_PER_CASE_MAP[p?.code] || parseInt(p?.packs_per_case) || 6)
-                      updateEditItem(idx, 'units_per_pack', UNITS_PER_PACK_MAP[p?.code] || parseInt(p?.units_per_pack) || 1)
-                    }}>
+                    <select style={{ ...sel, padding:'6px 10px', fontSize:12 }} value={productSelectValue(item.product_code)} onChange={e => { if (e.target.value !== CUSTOM_CAKE_CODE) setEditLineProduct(idx, codeFromSelect(e.target.value, item.product_code)) }}>
                       <option value="">{item.product_name || 'Select product...'}</option>
                       <ProductOptions products={products} item={item} />
                     </select>
                   </div>
-                  {item.product_code === CUSTOM_CAKE_CODE && <CakeOptions item={item} idx={idx} updateFn={updateEditItem} sel={sel} />}
+                  {isBuiltCake(item.product_code) && <CakeBuilder code={item.product_code} onChange={code => setEditLineProduct(idx, code)} stock={productFor(products, item.product_code).units} />}
+                      {isCakeLine(item.product_code) && <CakeMessage item={item} idx={idx} updateFn={updateEditItem} sel={sel} />}
                   <div style={{ display:'flex', alignItems:'center', gap:6 }}>
                     {isBulk
                       ? <span style={{ fontSize:10, color:'#E79B81', fontFamily:'var(--display)', letterSpacing:1, padding:'4px 8px', background:'#fff3ee', borderRadius:4 }}>UNITS</span>

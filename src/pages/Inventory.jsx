@@ -4,7 +4,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
 import { isWholeCake, isSoldOutCake, cakeCode, menuCode, ensureCakes } from '../lib/cakes'
-import CakeBuilder from '../components/CakeBuilder'
+import { CakeForm } from '../components/CakeBuilder'
 import { RM_ALIAS, resolveRMName } from '../lib/rawMaterialAlias'
 
 // ── Finished Goods groupings ──────────────────────────────
@@ -1231,7 +1231,7 @@ export default function Inventory() {
             <button className="modal-close" onClick={() => setAddCake(null)}>×</button>
             <div className="modal-title">ADD CAKES IN STOCK</div>
             <div style={{ fontSize: 12, color: 'var(--ink3)', marginBottom: 12 }}>For cakes already in the freezer. Newly made cakes go through Production, which also deducts the slabs, filling and frosting.</div>
-            <CakeBuilder pickCake code={addCake.code} onChange={code => setAddCake(a => ({ ...a, code }))} stock={products.find(p => p.code === menuCode(addCake.code))?.units || 0} />
+            <CakeForm code={addCake.code} onChange={code => setAddCake(a => ({ ...a, code }))} stock={products.find(p => p.code === menuCode(addCake.code))?.units || 0} />
             <div className="field"><label>How many do you have in total?</label>
               <input type="number" min="0" value={addCake.qty} onChange={e => setAddCake(a => ({ ...a, qty: e.target.value }))} style={{ fontSize: 20, textAlign: 'center' }} />
             </div>

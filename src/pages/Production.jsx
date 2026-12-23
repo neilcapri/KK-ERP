@@ -17,8 +17,8 @@ import { SLAB_WEIGHT_G } from '../lib/wipCosting'
 // lib/rawMaterialAlias.js — so Production and Costing never drift apart.
 import { resolveRMName } from '../lib/rawMaterialAlias'
 import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, BATCH_YIELD, loadProductConfig } from '../lib/productConfig'
-import { CUSTOM_CAKE_CODE, isBuiltCake, cakeRecipe, ensureCakes, menuCode, productSelectValue, codeFromSelect } from '../lib/cakes'
-import CakeBuilder, { CakeOptions } from '../components/CakeBuilder'
+import { CUSTOM_CAKE_CODE, isBuiltCake, cakeRecipe, ensureCakes, menuCode, codeFromSelect } from '../lib/cakes'
+import CakeBuilder, { ONE_CAKE_VALUE, oneCakeSelectValue } from '../components/CakeBuilder'
 
 // Tray / log / cake yields and pack sizes now live in the products table (units_per_pack,
 // tray_yield, log_yield, cake_yield) — see lib/productConfig.js. Edit them there, not here.
@@ -588,7 +588,7 @@ export default function Production() {
     const code = menuCode(form.code)
     const { date, inputType, inputQty, outputUnits, rejectedUnits, rejectionReason, notes } = form
     if (!code || !inputQty || !outputUnits) { alert('Please fill in all fields.'); return }
-    if (code === CUSTOM_CAKE_CODE) { alert('Please pick which cake this is from the Whole cakes section of the product list.'); return }
+    if (code === CUSTOM_CAKE_CODE) { alert('Please pick which cake this is — choose 🎂 Custom Cake in the product list.'); return }
     const totalOutput = parseInt(outputUnits)
     const rejected = parseInt(rejectedUnits) || 0
     const goodUnits = totalOutput - rejected
@@ -904,14 +904,14 @@ export default function Production() {
               <div className="field"><label>Date</label><input type="date" value={form.date} onChange={e => setForm(f=>({...f,date:e.target.value}))} /></div>
               <div className="field">
                 <label>Product</label>
-                <select style={selectStyle} value={productSelectValue(form.code)} onChange={e => handleCodeChange(codeFromSelect(e.target.value, form.code))}>
+                <select style={selectStyle} value={oneCakeSelectValue(form.code)} onChange={e => handleCodeChange(codeFromSelect(e.target.value, form.code))}>
                   <option value="">Select product...</option>
                   <ProductOptions products={products} />
                 </select>
               </div>
               {isBuiltCake(form.code) ? (
                 <>
-                  <CakeBuilder code={form.code} onChange={handleCodeChange} stock={products.find(p => p.code === form.code)?.units || 0} />
+                  <CakeBuilder pickCake code={form.code} onChange={handleCodeChange} stock={products.find(p => p.code === form.code)?.units || 0} />
                   <div className="field">
                     <label>How many cakes?</label>
                     <input type="number" value={form.inputQty} onChange={e => handleQtyChange(e.target.value)} placeholder="0" />
@@ -1383,12 +1383,12 @@ export default function Production() {
             <div className="field"><label>Date</label><input type="date" value={schedForm.scheduled_date} onChange={e => setSchedForm(f=>({...f,scheduled_date:e.target.value}))} /></div>
             <div className="field">
               <label>Product</label>
-              <select style={selectStyle} value={productSelectValue(schedForm.product_code)} onChange={e => handleSchedProductChange(codeFromSelect(e.target.value, schedForm.product_code))}>
+              <select style={selectStyle} value={oneCakeSelectValue(schedForm.product_code)} onChange={e => handleSchedProductChange(codeFromSelect(e.target.value, schedForm.product_code))}>
                 <option value="">Select...</option>
                 <ProductOptions products={products} />
               </select>
             </div>
-            <CakeBuilder code={schedForm.product_code} onChange={handleSchedProductChange} />
+            <CakeBuilder pickCake code={schedForm.product_code} onChange={handleSchedProductChange} />
             <div className="field-row">
               <div className="field" style={{margin:0}}>
                 <label>Input Type</label>
@@ -1442,12 +1442,12 @@ export default function Production() {
             </div>
             <div className="field">
               <label>Product</label>
-              <select style={selectStyle} value={productSelectValue(editForm.product_code)} onChange={e => handleEditProductChange(codeFromSelect(e.target.value, editForm.product_code))}>
+              <select style={selectStyle} value={oneCakeSelectValue(editForm.product_code)} onChange={e => handleEditProductChange(codeFromSelect(e.target.value, editForm.product_code))}>
                 <option value="">Select...</option>
                 <ProductOptions products={products} />
               </select>
             </div>
-            <CakeBuilder code={editForm.product_code} onChange={handleEditProductChange} />
+            <CakeBuilder pickCake code={editForm.product_code} onChange={handleEditProductChange} />
             <div className="field-row">
               <div className="field" style={{margin:0}}>
                 <label>Input Type</label>
@@ -1495,11 +1495,11 @@ export default function Production() {
   )
 }
 
-// Product dropdown: regular products, then whole cakes (see CakeBuilder).
+// Product dropdown: one Custom Cake entry on top (see CakeBuilder), then products.
 function ProductOptions({ products }) {
   return (<>
+    <option value={ONE_CAKE_VALUE}>🎂 Custom Cake</option>
     {products.filter(p => p.active !== false && p.code !== CUSTOM_CAKE_CODE && !isBuiltCake(p.code)).map(p => <option key={p.code} value={p.code}>{p.category==='WIP' ? '🧁 ' : ''}{p.code} — {p.name}</option>)}
-    <CakeOptions />
   </>)
 }
 

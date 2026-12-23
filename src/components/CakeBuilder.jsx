@@ -1,6 +1,6 @@
 import { CAKE_MENU, CUSTOM_CAKES, CUSTOM_VALUE, CAKE_FILLINGS, CAKE_FROSTINGS, CAKE_VALUE, parseCake, cakeCode, cakeName, sizeLabel, slabLabel } from '../lib/cakes'
 
-// The "Whole cakes" part of a product dropdown.
+// The "Whole cakes" part of the Orders product dropdown: every cake by name.
 export function CakeOptions() {
   return (
     <optgroup label="Whole cakes">
@@ -9,6 +9,11 @@ export function CakeOptions() {
     </optgroup>
   )
 }
+
+// Production lists all cakes as one "Custom Cake" entry; the cake itself is picked
+// in CakeBuilder (pickCake). Choosing it starts on the first cake of the menu.
+export const ONE_CAKE_VALUE = CAKE_VALUE + CAKE_MENU[0].key
+export const oneCakeSelectValue = code => parseCake(code) ? ONE_CAKE_VALUE : (code || '')
 
 // The choices for one cake, limited to what is on the menu (lib/cakes.js); a
 // custom cake can have any slab, size, filling and frosting. A
@@ -31,7 +36,7 @@ export default function CakeBuilder({ code, onChange, stock, pickCake }) {
   return (
     <div style={{ width: '100%', background: '#fff', border: '1px dashed var(--kk-peach)', borderRadius: 6, padding: 10, marginBottom: 10 }}>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        {pickCake && pick('Cake', 'key', [...CAKE_MENU.map(x => [x.key, x.name]), [c.cake.custom ? c.key : 'XV', 'Custom cake (pick everything)']])}
+        {pickCake && pick('Cake', 'key', [...CAKE_MENU.map(x => [x.key, x.name]), [c.cake.custom ? c.key : 'XV', 'Mix your own (pick everything)']])}
         {pick('Size', 'size', c.cake.sizes.map(x => [x, sizeLabel(x)]))}
         {pick('Frosting', 'frosting', c.cake.frostings.map(x => [x, CAKE_FROSTINGS[x].name]))}
         {pick('Filling', 'filling', c.cake.fillings.map(x => [x, CAKE_FILLINGS[x].name]))}

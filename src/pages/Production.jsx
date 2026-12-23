@@ -17,6 +17,8 @@ import { SLAB_WEIGHT_G } from '../lib/wipCosting'
 // lib/rawMaterialAlias.js — so Production and Costing never drift apart.
 import { resolveRMName } from '../lib/rawMaterialAlias'
 import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, BATCH_YIELD, loadProductConfig } from '../lib/productConfig'
+import { CUSTOM_CAKE_CODE, isBuiltCake, cakeRecipe, ensureCakes, menuCode, productSelectValue, codeFromSelect } from '../lib/cakes'
+import CakeBuilder, { CakeOptions } from '../components/CakeBuilder'
 
 // Tray / log / cake yields and pack sizes now live in the products table (units_per_pack,
 // tray_yield, log_yield, cake_yield) — see lib/productConfig.js. Edit them there, not here.
@@ -24,16 +26,10 @@ import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, BATCH_YIELD, loadProductC
 const REJECTION_REASONS = ['Burnt', 'Undercooked', 'Damaged', 'Packaging Defect', 'Failed QC', 'Other']
 
 // ── Custom Cake configurator ─────────────────────────────────
-// "Custom Cake" (product code CSTCK, $60) has no fixed recipe — its WIP mix
-// changes with what the customer picked in Orders (slab flavor / size / layer
-// count / frosting flavor). Every other cake in the system has one static set
-// of `bom` rows for its product_code; CSTCK deliberately has NONE — instead,
-// whichever WIP layer + frosting the kitchen actually used gets deducted
-// directly here, computed from the same 4 choices captured on the order.
-// Layer + frosting codes below are Paleo-line WIP SKUs (confirmed against the
-// live products table on 2026-09-12) — the only line with both 6" and 9"
-// layer stock. Update these maps here if that ever changes.
-const CUSTOM_CAKE_CODE = 'CSTCK'
+// Whole cakes are ordinary products now (see lib/cakes.js) and deduct their slabs, filling and frosting through their
+// recipe like everything else. What's left here is for OLD entries logged under
+// the shared "Custom Cake" code (CSTCK): deleting one still has to put back
+// exactly the WIP it took, worked out from the [CAKE:...] tag in its notes.
 // "Cupcake Frosting" (product code CUPFROST) — a simple flat-rate labour
 // product, $1/cupcake, logged just like any other batch. No BOM/RM check
 // needed (no bom rows exist for it) and no per-batch config like Custom
@@ -42,26 +38,6 @@ const CUSTOM_CAKE_CODE = 'CSTCK'
 // prices it correctly with zero extra code. This constant only drives the
 // friendly display label below.
 const CUPCAKE_FROSTING_CODE = 'CUPFROST'
-const CAKE_SLAB_OPTIONS = ['Chocolate', 'Vanilla', 'KLR']
-const CAKE_SIZE_OPTIONS = ['6', '9']
-const CAKE_LAYER_OPTIONS = ['2', '3', '4']
-const CAKE_FROSTING_OPTIONS = ['Chocolate', 'Vanilla Paleo', 'Vanilla Keto', 'Cream Cheese', 'Truffle Cream']
-// Display names for frosting values (the stored value stays the same so old
-// production tags still parse). 'Vanilla Paleo' is the maple sugar frosting.
-const CAKE_FROSTING_LABELS = { Chocolate: 'Chocolate Ganache', 'Vanilla Paleo': 'Maple Sugar (Paleo Frosting)' }
-const CAKE_FILLING_OPTIONS = ['None', 'Strawberry Jam', 'Raspberry Jam', 'Hazelnut']
-// Named cakes — picking one pre-fills slab / filling / frosting. `frostings`
-// lists the allowed frostings; the first is the default.
-const CAKE_FLAVOURS = [
-  { name: 'Vanilla Strawberry',   slab: 'Vanilla',   filling: 'Strawberry Jam', frostings: ['Vanilla Paleo'] },
-  { name: 'Vanilla Raspberry',    slab: 'Vanilla',   filling: 'Raspberry Jam',  frostings: ['Vanilla Paleo'] },
-  { name: 'Chocolate Hazelnut',   slab: 'Chocolate', filling: 'Hazelnut',       frostings: ['Chocolate'] },
-  { name: 'Chocolate Raspberry',  slab: 'Chocolate', filling: 'Raspberry Jam',  frostings: ['Chocolate', 'Vanilla Paleo'] },
-  { name: 'Chocolate Strawberry', slab: 'Chocolate', filling: 'Strawberry Jam', frostings: ['Chocolate', 'Vanilla Paleo'] },
-  { name: 'Chocolate Truffle',    slab: 'Chocolate', filling: 'None',           frostings: ['Truffle Cream'] },
-]
-const DEFAULT_CAKE_CONFIG = { slab: 'Chocolate', size: '6', layers: '2', frosting: 'Chocolate', filling: 'None', flavour: '' }
-
 const CAKE_LAYER_WIP = {
   'Chocolate-6': 'WIPPCCKE6', 'Chocolate-9': 'WIPPCCKE9',
   'Vanilla-6': 'WIPPVCKE6', 'Vanilla-9': 'WIPPVCKE9',
@@ -90,8 +66,7 @@ function fillingGramsFor(size) {
 }
 
 // Returns the WIP components (code/qty/unit/label) a batch of `qty` custom
-// cakes with this config needs — used both to deduct on save and to restore
-// on delete, so the two stay perfectly symmetric.
+// cakes with this config used — to put it back when an old entry is deleted.
 function customCakeWipNeeds(cfg, qty) {
   const layers = parseInt(cfg.layers) || 2
   const layerCode = CAKE_LAYER_WIP[cfg.slab + '-' + cfg.size]
@@ -116,15 +91,36 @@ function customCakeWipNeeds(cfg, qty) {
 // WIP stock move also writes the same value to freezer_units — otherwise
 // logging a new WIP batch (which rebuilt units from freezer_units) silently
 // undid every deduction made since the last batch.
+// Recipe rows as this page needs them.
+// - bom.rm_name may only hold names from raw_materials, so a row for a slab,
+//   filling or frosting has rm_name empty and just wip_code. Copy the code over:
+//   the loops below skip rows without rm_name, and the item was never deducted.
+// - Slabs are counted in pieces. A recipe that lists one in grams (60 g of a tray
+//   slab) becomes a fraction of a slab, not 60 slabs.
+function normBom(rows) {
+  return (rows || []).map(b => {
+    const slabG = SLAB_WEIGHT_G[b.wip_code || b.rm_name]
+    const grams = /^(g|gm|gms|grams?)$/i.test((b.unit || '').trim())
+    return {
+      ...b, rm_name: b.rm_name || b.wip_code || null,
+      ...(slabG && grams ? { qty_per_unit: (parseFloat(b.qty_per_unit) || 0) / slabG, unit: 'ea' } : {}),
+    }
+  })
+}
+
+// The WIP item a recipe line uses. Exact code first: two WIP codes can differ
+// only by upper/lower case (WIPkVCKE6 / WIPKVCKE6), and matching without case
+// alone could read one item's stock and write it to the other.
+function wipForLine(item, wips) {
+  const list = wips || []
+  const name = (item.rm_name || '').toLowerCase()
+  return list.find(w => w.code === item.wip_code) || list.find(w => w.code === item.rm_name) || list.find(w => w.code.toLowerCase() === name) || null
+}
+
 async function setWIPStock(code, newUnits) {
   return supabase.from('products').update({ units: newUnits, freezer_units: newUnits }).eq('code', code)
 }
 
-function buildCakeTag(cfg) {
-  // filling + flavour were added 2026-11; older tags have only 4 fields and
-  // still parse (filling defaults to None).
-  return '[CAKE:' + cfg.slab + '|' + cfg.size + '|' + cfg.layers + '|' + cfg.frosting + '|' + (cfg.filling || 'None') + '|' + (cfg.flavour || '') + ']'
-}
 function parseCakeTag(notes) {
   const m = /^\[CAKE:([^|\]]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)(?:\|([^|\]]*))?(?:\|([^|\]]*))?\]/.exec(notes || '')
   if (!m) return null
@@ -165,7 +161,7 @@ function convertBomQty(qty, bomUnit, rmUnit) {
 }
 
 function packsDisplay(code, units) {
-  if (code === CUSTOM_CAKE_CODE) return units + ' custom cake' + (units === 1 ? '' : 's')
+  if (code === CUSTOM_CAKE_CODE || isBuiltCake(code)) return units + ' cake' + (units === 1 ? '' : 's')
   if (code === CUPCAKE_FROSTING_CODE) return units + ' cupcake' + (units === 1 ? '' : 's') + ' frosted'
   const ps = PACK_SIZE[code]
   if (!ps || !units) return units + ' units'
@@ -189,10 +185,6 @@ function productionValueFor(prod) {
 // production entry itself (productions.value_override, set in saveProduction)
 // and preferred here over the generic products-table lookup everywhere a
 // production entry's dollar value is displayed.
-const CAKE_PRICE = { '6-2': 15, '6-3': 20, '6-4': 30, '9-2': 20, '9-3': 30, '9-4': 40 }
-function priceForCake(size, layers) {
-  return CAKE_PRICE[size + '-' + layers] ?? (size === '9' ? 20 : 15)
-}
 function valueForEntry(h, prod) {
   if (h.value_override != null) return parseFloat(h.value_override) || 0
   return sellableQty(h.product_code, h.output_units) * productionValueFor(prod)
@@ -221,7 +213,6 @@ export default function Production() {
   const [historySearchCode, setHistorySearchCode] = useState('')
   const [historySearchResults, setHistorySearchResults] = useState(null)
   const [historySearchLoading, setHistorySearchLoading] = useState(false)
-  const [cakeConfig, setCakeConfig] = useState(DEFAULT_CAKE_CONFIG)
   // Running-balance RM/WIP projection across the whole open schedule —
   // { byId: { [scheduleId]: warns[] }, summary: [...] } — see projectSchedule().
   const [schedProjection, setSchedProjection] = useState(null)
@@ -240,7 +231,7 @@ export default function Production() {
     setLoading(true)
     await loadProductConfig()
     const [p, s, h, rm] = await Promise.all([
-      supabase.from('products').select('code,name,category,price_per_pack,production_value,active').order('code'),
+      supabase.from('products').select('code,name,category,price_per_pack,production_value,active,units').order('code'),
       supabase.from('production_schedule').select('*').order('scheduled_date').limit(50),
       supabase.from('productions').select('*').order('date', { ascending: false }).order('created_at', { ascending: false }).limit(100),
       supabase.from('raw_materials').select('name,stock,unit').order('name'),
@@ -294,7 +285,7 @@ export default function Production() {
     const wipMap = {}
     ;(wipProds || []).forEach(w => { wipMap[w.code.toLowerCase()] = w })
     const bomBy = {}
-    ;(bomRows || []).forEach(b => { (bomBy[b.product_code] = bomBy[b.product_code] || []).push(b) })
+    normBom(bomRows).forEach(b => { (bomBy[b.product_code] = bomBy[b.product_code] || []).push(b) })
 
     // Same date: WIP batches first, so a WIP made that day is available to
     // the products that use it. Otherwise keep the schedule's own order.
@@ -334,12 +325,12 @@ export default function Production() {
       const warns = []
       const out = parseFloat(s.planned_output) || calcOutput(s.product_code, s.input_type, s.planned_input)
       if (s.product_code === CUSTOM_CAKE_CODE) {
-        warns.push({ info: 'Custom cake — WIP checked at Run (depends on cake config)' })
+        warns.push({ info: 'Click Edit and pick which cake this is, so its stock can be checked' })
       } else {
         const rmMultiplier = SLAB_WEIGHT_G[s.product_code] ? out * SLAB_WEIGHT_G[s.product_code] : out
         for (const item of (bomBy[s.product_code] || [])) {
           if (!item.rm_name) continue
-          const wipProduct = wipMap[item.rm_name.toLowerCase()]
+          const wipProduct = wipForLine(item, wipProds)
           const wipCode = item.component_type === 'wip' ? item.wip_code : (wipProduct ? wipProduct.code : null)
           const need = (parseFloat(item.qty_per_unit) || 0) * rmMultiplier
           if (wipCode) {
@@ -430,35 +421,22 @@ export default function Production() {
     return rmNeeds
   }
 
-  async function checkRM(code, outputUnits, cakeConfigOverride) {
-    if (code === CUSTOM_CAKE_CODE) {
-      const cfg = cakeConfigOverride || cakeConfig
-      const needs = customCakeWipNeeds(cfg, outputUnits)
-      const wipCodes = await getWIPCodes()
-      const warns = []
-      for (const need of needs) {
-        if (!need.code) { warns.push({ rm: need.label, needed: '—', have: 'no WIP code mapped — check CAKE_LAYER_WIP/CAKE_FROSTING_WIP', isWip: true }); continue }
-        const wip = wipCodes.find(w => w.code === need.code)
-        const have = wip?.units || 0
-        const unitLabel = need.unit === 'ea' ? ' ea' : 'g'
-        if (!wip || have < need.qty) {
-          warns.push({ rm: (wip?.name || need.label) + ' [WIP]', needed: need.qty.toFixed(0) + unitLabel, have: (wip ? have.toFixed(0) + unitLabel : 'code ' + need.code + ' not found'), short: wip ? shortBy(need.qty, have, 0, unitLabel) : null, isWip: true })
-        }
-      }
-      return warns
-    }
+  async function checkRM(code, outputUnits) {
     const wipCodes = await getWIPCodes()
     // These 12 WIP "slab" codes have quantity entered = number of slabs/trays,
     // but their own BOM is stored per-gram-of-finished-slab — so raw-material
     // math needs grams (qty × slab weight), even though outputUnits itself
     // (used further down for stock) stays as the plain slab count.
     const rmMultiplier = SLAB_WEIGHT_G[code] ? outputUnits * SLAB_WEIGHT_G[code] : outputUnits
-    const { data: bom } = await supabase.from('bom').select('rm_name,qty_per_unit,component_type,wip_code,unit').eq('product_code', code)
-    if (!bom?.length) return []
+    const { data: bomRows } = await supabase.from('bom').select('rm_name,qty_per_unit,component_type,wip_code,unit').eq('product_code', code)
+      const bom = normBom(bomRows)
+    // A cake made for the first time isn't in the database yet — use its standard recipe
+    const lines = bom?.length ? bom : cakeRecipe(code)
+    if (!lines.length) return []
     const warns = []
-    for (const item of bom) {
+    for (const item of lines) {
       if (!item.rm_name) continue
-      const wipProduct = wipCodes.find(w => w.code.toLowerCase() === item.rm_name.toLowerCase())
+      const wipProduct = wipForLine(item, wipCodes)
       if (wipProduct || item.component_type === 'wip') {
         const wip = wipProduct || wipCodes.find(w => w.code === item.wip_code)
         if (!wip) continue
@@ -470,6 +448,9 @@ export default function Production() {
         }
       }
     }
+    // Cakes are assembled from slabs, filling and frosting already made — only
+    // those matter here, not the flour and eggs that went into them.
+    if (isBuiltCake(code)) return warns
     const rmNeeds = await flattenToRM(code, rmMultiplier, wipCodes)
     const rmNames = Object.keys(rmNeeds)
     if (rmNames.length > 0) {
@@ -492,14 +473,13 @@ export default function Production() {
   }
 
   async function handleCodeChange(code) {
-    // Custom Cake's "input" is just a headcount, not trays/loaves/etc.
-    const forcedType = code === CUSTOM_CAKE_CODE ? 'units' : form.inputType
+    // A cake's "input" is just a headcount, not trays/loaves/etc.
+    const forcedType = isBuiltCake(code) ? 'units' : form.inputType
     setForm(f => ({ ...f, code, inputType: forcedType }))
-    if (code === CUSTOM_CAKE_CODE) setCakeConfig(DEFAULT_CAKE_CONFIG)
     if (code && form.inputQty) {
       const out = calcOutput(code, forcedType, form.inputQty)
       setForm(f => ({ ...f, outputUnits: String(out) }))
-      const warns = await checkRM(code, out, code === CUSTOM_CAKE_CODE ? DEFAULT_CAKE_CONFIG : undefined)
+      const warns = await checkRM(code, out)
       setRmWarnings(warns)
     }
   }
@@ -527,31 +507,11 @@ export default function Production() {
     }
   }
 
-  // Updates one cake-config dropdown and immediately re-checks WIP stock
-  // against the merged selection (not the stale pre-update state).
-  function applyCakeFlavour(name) {
-    const f = CAKE_FLAVOURS.find(x => x.name === name)
-    const merged = f
-      ? { ...cakeConfig, flavour: f.name, slab: f.slab, filling: f.filling, frosting: f.frostings[0] }
-      : { ...cakeConfig, flavour: '' }
-    setCakeConfig(merged)
-    if (form.code === CUSTOM_CAKE_CODE && form.outputUnits) {
-      checkRM(form.code, parseInt(form.outputUnits) || 0, merged).then(setRmWarnings)
-    }
-  }
-
-  function updateCakeConfig(field, val) {
-    const merged = { ...cakeConfig, [field]: val }
-    setCakeConfig(merged)
-    if (form.code === CUSTOM_CAKE_CODE && form.outputUnits) {
-      checkRM(form.code, parseInt(form.outputUnits) || 0, merged).then(setRmWarnings)
-    }
-  }
-
   // Products made by the mixer batch (BATCH_YIELD) default to 'batches';
   // switching away from one drops back to trays.
   function defaultInputType(code, current) {
     if (BATCH_YIELD[code]) return 'batches'
+    if (isBuiltCake(code)) return 'units'
     return current === 'batches' ? 'trays' : current
   }
 
@@ -605,8 +565,10 @@ export default function Production() {
   }
 
   async function saveEdit() {
-    const { scheduled_date, product_code, planned_input, input_type, notes } = editForm
+    const { scheduled_date, planned_input, input_type, notes } = editForm
+    const product_code = menuCode(editForm.product_code)
     if (!scheduled_date || !product_code) { alert('Please fill in date and product.'); return }
+    try { await ensureCakes([product_code]) } catch (err) { alert('Not saved — could not add this cake. ' + err.message); return }
     const { data: p } = await supabase.from('products').select('name').eq('code', product_code).single()
     const planned_output = calcOutput(product_code, input_type, planned_input)
     const { error } = await supabase.from('production_schedule').update({
@@ -623,14 +585,19 @@ export default function Production() {
   }
 
   async function saveProduction() {
-    const { code, date, inputType, inputQty, outputUnits, rejectedUnits, rejectionReason, notes } = form
+    const code = menuCode(form.code)
+    const { date, inputType, inputQty, outputUnits, rejectedUnits, rejectionReason, notes } = form
     if (!code || !inputQty || !outputUnits) { alert('Please fill in all fields.'); return }
+    if (code === CUSTOM_CAKE_CODE) { alert('Please pick which cake this is from the Whole cakes section of the product list.'); return }
     const totalOutput = parseInt(outputUnits)
     const rejected = parseInt(rejectedUnits) || 0
     const goodUnits = totalOutput - rejected
 
     if (rejected > totalOutput) { alert('Rejected units cannot exceed total output.'); return }
     if (rejected > 0 && !rejectionReason) { alert('Please select a rejection reason.'); return }
+
+    // First time this combination is made: give it its own stock line and recipe
+    try { await ensureCakes([code]) } catch (err) { alert('Not saved — could not add this cake. ' + err.message); return }
 
     addLog('Saving ' + code + ': ' + totalOutput + ' total, ' + rejected + ' rejected, ' + goodUnits + ' good...')
 
@@ -649,31 +616,14 @@ export default function Production() {
     addLog('✓ Freezer updated: +' + goodUnits + ' good units' + (rejected > 0 ? ' (' + rejected + ' rejected)' : '') + ' → ' + newFreezer + ' frozen', 'ok')
 
     // ── Deduct BOM for TOTAL output ──
-    // Custom Cake has no static bom rows — deduct the WIP layer + frosting
-    // that matches whatever slab/size/layers/frosting was actually configured.
-    if (code === CUSTOM_CAKE_CODE) {
-      const needs = customCakeWipNeeds(cakeConfig, totalOutput)
-      const wipCodes = await getWIPCodes()
-      let wipCount = 0
-      const missedWip = []
-      for (const need of needs) {
-        if (!need.code) { missedWip.push(need.label); continue }
-        const wip = wipCodes.find(w => w.code === need.code)
-        if (!wip) { missedWip.push(need.label + ' (code ' + need.code + ' not found)'); continue }
-        // No floor at 0 — if stock is insufficient, this goes negative on purpose
-        // so shortages are visible instead of silently hidden.
-        await setWIPStock(need.code, (wip.units || 0) - need.qty)
-        wipCount++
-      }
-      addLog('✓ ' + wipCount + ' WIP component(s) deducted for ' + totalOutput + ' custom cake(s) — ' + cakeConfig.slab + ' ' + cakeConfig.size + '" · ' + cakeConfig.layers + ' layers · ' + cakeConfig.frosting + ' frosting' + (cakeConfig.filling && cakeConfig.filling !== 'None' ? ' · ' + cakeConfig.filling + ' filling' : ''), 'ok')
-      if (missedWip.length) addLog('⚠️ Could not deduct: ' + missedWip.join(', ') + ' — check CAKE_LAYER_WIP/CAKE_FROSTING_WIP against the products table.', 'warn')
-    } else {
+    {
       // Same grams-for-RM-only split as checkRM above: these 12 slab codes get
       // their raw-material deduction scaled by slab weight, but the stock
       // update above (freezer_units/units) already used totalOutput as the
       // plain slab count, which is correct and untouched.
       const rmMultiplier = SLAB_WEIGHT_G[code] ? totalOutput * SLAB_WEIGHT_G[code] : totalOutput
-      const { data: bom } = await supabase.from('bom').select('rm_name,qty_per_unit,component_type,wip_code,unit').eq('product_code', code)
+      const { data: bomRows } = await supabase.from('bom').select('rm_name,qty_per_unit,component_type,wip_code,unit').eq('product_code', code)
+      const bom = normBom(bomRows)
       if (bom?.length) {
         const { data: wipProds } = await supabase.from('products').select('code,name,units').eq('category', 'WIP')
         const wipMap = {}
@@ -684,7 +634,7 @@ export default function Production() {
         const unitMismatchRM = []
         for (const item of bom) {
           if (!item.rm_name) continue
-          const wipProduct = wipMap[item.rm_name.toLowerCase()]
+          const wipProduct = wipForLine(item, wipProds)
           const wipCode = item.component_type === 'wip' ? item.wip_code : (wipProduct ? wipProduct.code : null)
           if (wipCode) {
             const wip = wipProduct || (wipProds || []).find(w => w.code === wipCode)
@@ -693,7 +643,7 @@ export default function Production() {
               // No floor at 0 — a shortage should show as a negative balance, not vanish.
               await setWIPStock(wipCode, (wip.units || 0) - deductQty)
               wipCount++
-            }
+            } else missedRM.push(wipCode)
           } else {
             const rm = findRM(allRMs, item.rm_name)
             if (!rm) { missedRM.push(item.rm_name); continue }
@@ -714,18 +664,10 @@ export default function Production() {
         if (unitMismatchRM.length) {
           addLog('⚠️ Unit mismatch, stock NOT deducted for: ' + unitMismatchRM.join(', ') + ' — fix the recipe unit or the Raw Material\'s tracked unit in Supabase.', 'warn')
         }
+      } else if (isBuiltCake(code)) {
+        addLog('⚠️ ' + code + ' has no recipe — slabs, filling and frosting were NOT deducted. Add it on the Recipes page.', 'warn')
       }
     }
-
-    // Custom Cake's config gets folded into notes as a parseable tag (no schema
-    // change needed) so deleteProduction can reverse the exact same WIP amounts.
-    const finalNotes = code === CUSTOM_CAKE_CODE ? (buildCakeTag(cakeConfig) + (notes ? ' ' + notes : '')) : notes
-    // Custom Cake's price depends on size + layers (see CAKE_PRICE), not a single
-    // fixed price_per_pack on the product — store the real dollar value for THIS
-    // batch directly on the entry so History/Dashboard show the correct amount
-    // instead of a flat per-unit guess. Needs `alter table productions add column
-    // value_override numeric;` run once in Supabase — see chat for the exact SQL.
-    const valueOverride = code === CUSTOM_CAKE_CODE ? priceForCake(cakeConfig.size, cakeConfig.layers) * goodUnits : null
 
     await supabase.from('productions').insert({
       date, product_code: code, product_name: prod?.name || code,
@@ -733,8 +675,7 @@ export default function Production() {
       output_units: goodUnits,
       rejected_units: rejected || 0,
       rejection_reason: rejected > 0 ? rejectionReason : null,
-      notes: finalNotes, created_by_name: profile?.name,
-      value_override: valueOverride
+      notes, created_by_name: profile?.name
     })
     await supabase.from('activity').insert({
       type: 'production',
@@ -744,7 +685,6 @@ export default function Production() {
     })
     addLog('✓ Production saved!', 'ok')
     setForm({ date: new Date().toISOString().split('T')[0], code: '', inputType: 'units', inputQty: '', outputUnits: '', rejectedUnits: '', rejectionReason: '', notes: '' })
-    setCakeConfig(DEFAULT_CAKE_CONFIG)
     setRmWarnings([])
     loadData()
   }
@@ -788,7 +728,8 @@ export default function Production() {
           }
         }
       } else {
-        const { data: bom } = await supabase.from('bom').select('rm_name,qty_per_unit,component_type,wip_code,unit').eq('product_code', h.product_code)
+        const { data: bomRows } = await supabase.from('bom').select('rm_name,qty_per_unit,component_type,wip_code,unit').eq('product_code', h.product_code)
+        const bom = normBom(bomRows)
         if (bom?.length) {
           const { data: wipProds } = await supabase.from('products').select('code,units').eq('category', 'WIP')
           const wipMap = {}
@@ -796,7 +737,7 @@ export default function Production() {
           const { data: allRMs } = await supabase.from('raw_materials').select('name,stock,unit')
           for (const item of bom) {
             if (!item.rm_name) continue
-            const wipProduct = wipMap[item.rm_name.toLowerCase()]
+            const wipProduct = wipForLine(item, wipProds)
             const wipCode = item.component_type === 'wip' ? item.wip_code : (wipProduct ? wipProduct.code : null)
             if (wipCode) {
               const wip = wipProduct || (wipProds || []).find(w => w.code === wipCode)
@@ -854,8 +795,10 @@ export default function Production() {
   }
 
   async function saveSchedule() {
-    const { scheduled_date, product_code, planned_input, input_type, notes } = schedForm
+    const { scheduled_date, planned_input, input_type, notes } = schedForm
+    const product_code = menuCode(schedForm.product_code)
     if (!scheduled_date || !product_code) { alert('Please fill in date and product.'); return }
+    try { await ensureCakes([product_code]) } catch (err) { alert('Not saved — could not add this cake. ' + err.message); return }
     const { data: p } = await supabase.from('products').select('name').eq('code', product_code).single()
     const planned_output = calcOutput(product_code, input_type, planned_input)
     const { error } = await supabase.from('production_schedule').insert({
@@ -881,7 +824,10 @@ export default function Production() {
     // its real input, so a batch-scheduled run opens with the product picked
     // and input/output left blank for the kitchen to fill in.
     const byBatch = s.input_type === 'batches'
-    setForm({ date: new Date().toISOString().split('T')[0], code: s.product_code, inputType: byBatch ? 'units' : (s.input_type || 'trays'), inputQty: byBatch ? '' : String(s.planned_input), outputUnits: byBatch ? '' : String(plannedOut), rejectedUnits: '', rejectionReason: '', notes: s.notes || '' })
+    // Scheduled under the old shared cake code: open with the product blank so
+    // the kitchen picks the actual cake.
+    const code = s.product_code === CUSTOM_CAKE_CODE ? '' : s.product_code
+    setForm({ date: new Date().toISOString().split('T')[0], code, inputType: byBatch ? 'units' : (s.input_type || 'trays'), inputQty: byBatch ? '' : String(s.planned_input), outputUnits: byBatch ? '' : String(plannedOut), rejectedUnits: '', rejectionReason: '', notes: s.notes || '' })
     setView('log')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
@@ -958,70 +904,17 @@ export default function Production() {
               <div className="field"><label>Date</label><input type="date" value={form.date} onChange={e => setForm(f=>({...f,date:e.target.value}))} /></div>
               <div className="field">
                 <label>Product</label>
-                <select style={selectStyle} value={form.code} onChange={e => handleCodeChange(e.target.value)}>
+                <select style={selectStyle} value={productSelectValue(form.code)} onChange={e => handleCodeChange(codeFromSelect(e.target.value, form.code))}>
                   <option value="">Select product...</option>
-                  {products.filter(p => p.active !== false).map(p => <option key={p.code} value={p.code}>{p.category==='WIP' ? '🧁 ' : ''}{p.code} — {p.name}</option>)}
+                  <ProductOptions products={products} />
                 </select>
               </div>
-              {form.code === CUSTOM_CAKE_CODE ? (
+              {isBuiltCake(form.code) ? (
                 <>
+                  <CakeBuilder code={form.code} onChange={handleCodeChange} stock={products.find(p => p.code === form.code)?.units || 0} />
                   <div className="field">
-                    <label>How many custom cakes?</label>
+                    <label>How many cakes?</label>
                     <input type="number" value={form.inputQty} onChange={e => handleQtyChange(e.target.value)} placeholder="0" />
-                  </div>
-                  <div style={{ background: '#fff', border: '1px dashed var(--kk-peach)', borderRadius: 6, padding: 10, marginBottom: 14 }}>
-                    <div style={{ fontSize: 10, letterSpacing: 1.5, textTransform: 'uppercase', color: 'var(--ink3)', marginBottom: 8 }}>What was actually baked</div>
-                    <div className="field" style={{ marginBottom: 8 }}>
-                      <label>Cake</label>
-                      <select style={selectStyle} value={cakeConfig.flavour || ''} onChange={e => applyCakeFlavour(e.target.value)}>
-                        <option value="">Custom (pick below)</option>
-                        {CAKE_FLAVOURS.map(f => <option key={f.name} value={f.name}>{f.name}</option>)}
-                      </select>
-                    </div>
-                    <div className="field-row" style={{ marginBottom: 8 }}>
-                      <div className="field" style={{margin:0}}>
-                        <label>Slab</label>
-                        <select style={selectStyle} value={cakeConfig.slab} onChange={e => updateCakeConfig('slab', e.target.value)}>
-                          {CAKE_SLAB_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-                        </select>
-                      </div>
-                      <div className="field" style={{margin:0}}>
-                        <label>Size</label>
-                        <select style={selectStyle} value={cakeConfig.size} onChange={e => updateCakeConfig('size', e.target.value)}>
-                          {CAKE_SIZE_OPTIONS.map(o => <option key={o} value={o}>{o}"</option>)}
-                        </select>
-                      </div>
-                    </div>
-                    <div className="field-row" style={{ marginBottom: 0 }}>
-                      <div className="field" style={{margin:0}}>
-                        <label>Layers</label>
-                        <select style={selectStyle} value={cakeConfig.layers} onChange={e => updateCakeConfig('layers', e.target.value)}>
-                          {CAKE_LAYER_OPTIONS.map(o => <option key={o} value={o}>{o} layers</option>)}
-                        </select>
-                      </div>
-                      <div className="field" style={{margin:0}}>
-                        <label>Frosting</label>
-                        <select style={selectStyle} value={cakeConfig.frosting} onChange={e => updateCakeConfig('frosting', e.target.value)}>
-                          {(CAKE_FLAVOURS.find(f => f.name === cakeConfig.flavour)?.frostings || CAKE_FROSTING_OPTIONS).map(o => <option key={o} value={o}>{CAKE_FROSTING_LABELS[o] || o}</option>)}
-                        </select>
-                      </div>
-                    </div>
-                    <div className="field" style={{ margin: '8px 0 0' }}>
-                      <label>Filling</label>
-                      <select style={selectStyle} value={cakeConfig.filling || 'None'} onChange={e => updateCakeConfig('filling', e.target.value)}>
-                        {CAKE_FILLING_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-                      </select>
-                    </div>
-                    {form.outputUnits > 0 && (() => {
-                      const needs = customCakeWipNeeds(cakeConfig, parseInt(form.outputUnits) || 0)
-                      const unitPrice = priceForCake(cakeConfig.size, cakeConfig.layers)
-                      return (
-                        <div style={{ marginTop: 10, fontSize: 11, color: 'var(--ink3)' }}>
-                          <div>Will deduct: {needs.map(n => (n.code || '⚠️ unmapped') + ' — ' + n.qty + (n.unit === 'ea' ? ' ea' : 'g')).join('  ·  ')}</div>
-                          <div style={{ marginTop: 4, fontWeight: 700, color: 'var(--kk-peach)' }}>Value: ${unitPrice}/cake × {form.outputUnits} = ${(unitPrice * (parseInt(form.outputUnits) || 0)).toFixed(0)}</div>
-                        </div>
-                      )
-                    })()}
                   </div>
                 </>
               ) : (
@@ -1490,11 +1383,12 @@ export default function Production() {
             <div className="field"><label>Date</label><input type="date" value={schedForm.scheduled_date} onChange={e => setSchedForm(f=>({...f,scheduled_date:e.target.value}))} /></div>
             <div className="field">
               <label>Product</label>
-              <select style={selectStyle} value={schedForm.product_code} onChange={e => handleSchedProductChange(e.target.value)}>
+              <select style={selectStyle} value={productSelectValue(schedForm.product_code)} onChange={e => handleSchedProductChange(codeFromSelect(e.target.value, schedForm.product_code))}>
                 <option value="">Select...</option>
-                {products.filter(p => p.active !== false).map(p => <option key={p.code} value={p.code}>{p.category==='WIP' ? '🧁 ' : ''}{p.code} — {p.name}</option>)}
+                <ProductOptions products={products} />
               </select>
             </div>
+            <CakeBuilder code={schedForm.product_code} onChange={handleSchedProductChange} />
             <div className="field-row">
               <div className="field" style={{margin:0}}>
                 <label>Input Type</label>
@@ -1548,11 +1442,12 @@ export default function Production() {
             </div>
             <div className="field">
               <label>Product</label>
-              <select style={selectStyle} value={editForm.product_code} onChange={e => handleEditProductChange(e.target.value)}>
+              <select style={selectStyle} value={productSelectValue(editForm.product_code)} onChange={e => handleEditProductChange(codeFromSelect(e.target.value, editForm.product_code))}>
                 <option value="">Select...</option>
-                {products.filter(p => p.active !== false).map(p => <option key={p.code} value={p.code}>{p.category==='WIP' ? '🧁 ' : ''}{p.code} — {p.name}</option>)}
+                <ProductOptions products={products} />
               </select>
             </div>
+            <CakeBuilder code={editForm.product_code} onChange={handleEditProductChange} />
             <div className="field-row">
               <div className="field" style={{margin:0}}>
                 <label>Input Type</label>
@@ -1598,6 +1493,14 @@ export default function Production() {
       )}
     </>
   )
+}
+
+// Product dropdown: regular products, then whole cakes (see CakeBuilder).
+function ProductOptions({ products }) {
+  return (<>
+    {products.filter(p => p.active !== false && p.code !== CUSTOM_CAKE_CODE && !isBuiltCake(p.code)).map(p => <option key={p.code} value={p.code}>{p.category==='WIP' ? '🧁 ' : ''}{p.code} — {p.name}</option>)}
+    <CakeOptions />
+  </>)
 }
 
 function DailyTotal({ rows, products, isAdmin }) {

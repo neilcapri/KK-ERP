@@ -3,6 +3,8 @@ import { useLocation } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
+import { isWholeCake, isSoldOutCake, cakeCode, menuCode, ensureCakes } from '../lib/cakes'
+import CakeBuilder from '../components/CakeBuilder'
 import { RM_ALIAS, resolveRMName } from '../lib/rawMaterialAlias'
 
 // ── Finished Goods groupings ──────────────────────────────
@@ -14,8 +16,8 @@ const FG_GROUPS = [
   { label: 'Paleo Cookies', codes: ['HPCo','HPC','POS','PGCo','PVHC','PVHCBu'] },
   { label: 'Keto Cookies',  codes: ['KAB','KWAL','KABIS','KCOC','KSCo','KSCO'] },
   { label: 'Bars',          codes: ['VPB','VPCAN','PNF','PVBR','PVBRG'] },
-  { label: 'Slices',        codes: ['HRCS','VSCS','TRFCS'] },
-  { label: 'Cakes',         codes: ['TRFC','KLRCKE','KCCKE','KVCKE','ACC','AVBC','VDCCKE','PCrt'] },
+  { label: 'Slices',        codes: ['HRCS','VSCS','TRFCS','PCrt'] },
+  { label: 'Cakes',         codes: ['TRFC','KLRCKE','KCCKE','ACC','AVBC'] },
   { label: 'Mini Cakes',    codes: ['TMC','CMC','LMC','PRMC'] },
   { label: 'Seasonal',      codes: ['CCB','CCBS','SFNL','PRMNTBG','WSBIS','COBIS'] },
   { label: 'Natures',       codes: ['NALCOB','NALCO-S','NALCO-D','NBFB'] },
@@ -162,6 +164,10 @@ function aliasCodesOf(code) {
 export default function Inventory() {
   const { isAdmin, isKitchen } = useAuth()
   const [tab, setTab] = useState('fg')
+  const isCakes = tab === 'cakes' // Whole Cakes tab: same list as Finished Goods, simpler columns
+  const isFG = tab === 'fg' || isCakes
+  const [showSoldOut, setShowSoldOut] = useState(false)
+  const [addCake, setAddCake] = useState(null) // { code, qty } while "Add cakes" is open
   const [products, setProducts] = useState([])
   const [rms, setRMs] = useState([])
   const [catFilter, setCatFilter] = useState('all')
@@ -199,6 +205,7 @@ export default function Inventory() {
     if (tabParam === 'fg') setTab('fg')
     if (tabParam === 'pack') setTab('pack')
     if (tabParam === 'wip') setTab('wip')
+    if (tabParam === 'cakes') setTab('cakes')
     if (filterParam === 'alerts') setAlertFilter('low')
   }, [location.search])
   useEffect(() => { if (selectedProduct) loadProductHistory(selectedProduct, dateRange) }, [selectedProduct, dateRange])
@@ -392,11 +399,29 @@ export default function Inventory() {
     setPackSaving(false)
   }
 
+  // Whole cakes already in the freezer that were never logged in Production.
+  // Sets the count for that exact cake; slabs and frosting are not deducted.
+  async function saveAddCake() {
+    const code = menuCode(addCake.code)
+    const qty = parseInt(addCake.qty)
+    if (!(qty >= 0)) { alert('Enter how many you have.'); return }
+    try { await ensureCakes([code]) } catch (err) { alert('Not saved. ' + err.message); return }
+    const { data: p } = await supabase.from('products').select('name,units').eq('code', code).single()
+    const { error } = await supabase.from('products').update({ units: qty, freezer_units: qty, packed_units: 0 }).eq('code', code)
+    if (error) { alert('Not saved. ' + error.message); return }
+    await supabase.from('stock_adjustments').insert({ type: 'fg', item_code: code, item_name: p?.name || code, old_value: p?.units || 0, new_value: qty, reason: 'Counted in freezer' })
+    await supabase.from('activity').insert({ type: 'stock', title: code + ' counted', description: (p?.units || 0) + ' -> ' + qty })
+    setAddCake(null)
+    loadData()
+  }
+
   async function saveEdit() {
     const newVal = parseFloat(editVal)
     if (isNaN(newVal)) return
-    const oldVal = (tab === 'fg' || tab === 'wip') ? editItem.units : editItem.stock
-    if (tab === 'fg') {
+    const oldVal = (isFG || tab === 'wip') ? editItem.units : editItem.stock
+    if (isCakes) {
+      await supabase.from('products').update({ units: newVal, freezer_units: newVal, packed_units: 0 }).eq('code', editItem.code)
+    } else if (tab === 'fg') {
       const freezerVal = parseFloat(editFreezerVal)
       const packedVal = parseFloat(editPackedVal)
       const update = { units: newVal }
@@ -408,21 +433,23 @@ export default function Inventory() {
     } else {
       await supabase.from('raw_materials').update({ stock: newVal }).eq('name', editItem.name)
     }
-    await supabase.from('stock_adjustments').insert({ type: tab, item_code: editItem.code || editItem.name, item_name: editItem.name || editItem.code, old_value: oldVal, new_value: newVal, reason: editReason || 'Manual correction' })
+    await supabase.from('stock_adjustments').insert({ type: isFG ? 'fg' : tab, item_code: editItem.code || editItem.name, item_name: editItem.name || editItem.code, old_value: oldVal, new_value: newVal, reason: editReason || 'Manual correction' })
     await supabase.from('activity').insert({ type: 'stock', title: (editItem.code || editItem.name) + ' corrected', description: oldVal + ' -> ' + newVal + ' — ' + (editReason || 'Manual correction') })
     setEditItem(null); setEditVal(''); setEditReason(''); setEditFreezerVal(''); setEditPackedVal('')
     loadData()
   }
 
+  const inFGTab = p => isWholeCake(p.code) === isCakes
   const fgCategories = ['all', ...new Set(
-    products.filter(p => !BULK_FG_EXCLUDE.has(p.code) && p.category !== 'WIP').map(p => p.category)
+    products.filter(p => inFGTab(p) && !BULK_FG_EXCLUDE.has(p.code) && p.category !== 'WIP').map(p => p.category)
   )]
   const rmCategories = ['all', ...new Set(rms.map(r => r.category))]
   const wipCategories = ['all', ...new Set(products.filter(p => p.category === 'WIP').map(p => p.wip_unit === 'ea' ? 'Cake Slab (ea)' : 'Batch (g)'))]
 
   const filteredFG = products.filter(p => {
     if (BULK_FG_EXCLUDE.has(p.code) || p.category === 'WIP') return false
-    if (p.active === false) return false
+    if (p.active === false || !inFGTab(p)) return false
+    if (isSoldOutCake(p) && !showSoldOut) return false
     if (alertFilter && p.units > p.min_stock) return false
     if (catFilter !== 'all' && p.category !== catFilter) return false
     if (search && !p.code.toLowerCase().includes(search.toLowerCase()) && !p.name.toLowerCase().includes(search.toLowerCase())) return false
@@ -447,9 +474,9 @@ export default function Inventory() {
   })
 
   const fgStats = {
-    total: products.filter(p => !BULK_FG_EXCLUDE.has(p.code) && p.category !== 'WIP').reduce((s,p)=>s+Math.max(0,p.units),0),
-    low: products.filter(p => !BULK_FG_EXCLUDE.has(p.code) && p.category !== 'WIP' && p.units>0 && p.units<=p.min_stock).length,
-    out: products.filter(p => !BULK_FG_EXCLUDE.has(p.code) && p.category !== 'WIP' && p.units<=0).length
+    total: products.filter(p => inFGTab(p) && !isSoldOutCake(p) && p.active !== false && !BULK_FG_EXCLUDE.has(p.code) && p.category !== 'WIP').reduce((s,p)=>s+Math.max(0,p.units),0),
+    low: products.filter(p => inFGTab(p) && !isSoldOutCake(p) && p.active !== false && !BULK_FG_EXCLUDE.has(p.code) && p.category !== 'WIP' && p.units>0 && p.units<=p.min_stock).length,
+    out: products.filter(p => inFGTab(p) && !isSoldOutCake(p) && p.active !== false && !BULK_FG_EXCLUDE.has(p.code) && p.category !== 'WIP' && p.units<=0).length
   }
   const rmStats = { total: rms.length, low: rms.filter(r=>r.stock>0&&r.stock<=r.min_stock).length, out: rms.filter(r=>r.stock<=0).length }
   const wipProducts = products.filter(p => p.category === 'WIP')
@@ -539,6 +566,7 @@ export default function Inventory() {
         <div style={{ display: 'flex', gap: 0, marginBottom: 20, borderBottom: '1px solid var(--border)' }}>
           {[
             { key: 'fg', label: '📦 Finished Goods' },
+            { key: 'cakes', label: '🎂 Whole Cakes' },
             { key: 'wip', label: '🧁 Cake Slabs' },
             { key: 'pack', label: '📦 Packing' },
             { key: 'rm', label: '🌿 Raw Materials' },
@@ -559,7 +587,7 @@ export default function Inventory() {
                   <label>Product</label>
                   <select style={sel} value={packForm.product_code} onChange={e => setPackForm(f => ({ ...f, product_code: e.target.value, packs: '' }))}>
                     <option value="">Select product...</option>
-                    {products.filter(p => !p.code.startsWith('WIP') && !BULK_FG_EXCLUDE.has(p.code)).map(p => (
+                    {products.filter(p => !p.code.startsWith('WIP') && !BULK_FG_EXCLUDE.has(p.code) && !isWholeCake(p.code)).map(p => (
                       <option key={p.code} value={p.code}>{p.code} — {p.name}</option>
                     ))}
                   </select>
@@ -654,10 +682,10 @@ export default function Inventory() {
 
         {tab !== 'pack' && (
           <>
-            {tab === 'fg' ? (
+            {isFG ? (
               <div className="grid4" style={{ marginBottom: 16 }}>
-                <div className="stat green"><div className="stat-label">Total Units</div><div className="stat-value">{fgStats.total.toLocaleString()}</div></div>
-                <div className="stat"><div className="stat-label">SKUs</div><div className="stat-value">{filteredFG.length}</div></div>
+                <div className="stat green"><div className="stat-label">{isCakes ? 'Total Cakes' : 'Total Units'}</div><div className="stat-value">{fgStats.total.toLocaleString()}</div></div>
+                <div className="stat"><div className="stat-label">{isCakes ? 'Kinds' : 'SKUs'}</div><div className="stat-value">{filteredFG.length}</div></div>
                 <div className="stat amber" style={{cursor:'pointer'}} onClick={() => setAlertFilter(alertFilter === 'low' ? null : 'low')}><div className="stat-label">Low Stock</div><div className="stat-value">{fgStats.low}</div></div>
                 <div className="stat red" style={{cursor:'pointer'}} onClick={() => setAlertFilter(alertFilter === 'out' ? null : 'out')}><div className="stat-label">Out of Stock</div><div className="stat-value">{fgStats.out}</div></div>
               </div>
@@ -685,20 +713,24 @@ export default function Inventory() {
             )}
 
             <div className="filter-bar">
-              {(tab === 'fg' ? fgCategories : tab === 'wip' ? wipCategories : rmCategories).map(cat => (
+              {isCakes && <>
+                {(isAdmin || isKitchen) && <button className="btn btn-green btn-sm" onClick={() => setAddCake({ code: cakeCode({ key: 'VS' }), qty: '' })}>+ Add cakes in stock</button>}
+                <button className="btn btn-secondary btn-sm" onClick={() => setShowSoldOut(v => !v)}>{showSoldOut ? 'Hide sold out' : 'Show sold out'}</button>
+              </>}
+              {(isCakes ? [] : tab === 'fg' ? fgCategories : tab === 'wip' ? wipCategories : rmCategories).map(cat => (
                 <button key={cat} className={'filter-btn ' + (catFilter===cat?'active':'')} onClick={() => setCatFilter(cat)}>{cat === 'all' ? 'All' : cat}</button>
               ))}
-              <input className="search-input" placeholder={'Search ' + (tab==='fg'?'product':tab==='wip'?'cake slab or frosting':'material') + '...'} value={search} onChange={e => setSearch(e.target.value)} />
+              <input className="search-input" placeholder={'Search ' + (isCakes?'cake':tab==='fg'?'product':tab==='wip'?'cake slab or frosting':'material') + '...'} value={search} onChange={e => setSearch(e.target.value)} />
             </div>
 
             {loading ? <div style={{ textAlign: 'center', padding: 40, color: 'var(--ink3)' }}>Loading...</div> : (
-              tab === 'fg' ? (
+              isFG ? (
                 <div style={{ display: 'grid', gridTemplateColumns: selectedProduct ? '1fr 420px' : '1fr', gap: 16, alignItems: 'start' }}>
                   <div className="table-wrap">
                     <table>
                       <thead>
                         <tr>
-                          <th>Code</th><th>Product</th><th>Packed</th><th>Frozen</th><th>Total</th><th>Status</th>
+                          <th>Code</th><th>{isCakes ? 'Cake' : 'Product'}</th>{!isCakes && <><th>Packed</th><th>Frozen</th></>}<th>{isCakes ? 'In stock' : 'Total'}</th><th>Status</th>
                           {(isAdmin || isKitchen) && <th></th>}
                         </tr>
                       </thead>
@@ -706,14 +738,14 @@ export default function Inventory() {
                         {(() => {
                           const grouped = []
                           const usedCodes = new Set()
-                          FG_GROUPS.forEach(grp => {
+                          ;(isCakes ? [] : FG_GROUPS).forEach(grp => {
                             const items = filteredFG.filter(p => grp.codes.includes(p.code) && !usedCodes.has(p.code))
                             items.forEach(p => usedCodes.add(p.code))
                             if (items.length > 0) grouped.push({ label: grp.label, items })
                           })
                           const remaining = filteredFG.filter(p => !usedCodes.has(p.code))
-                          if (remaining.length > 0) grouped.push({ label: 'Other', items: remaining })
-                          if (grouped.length === 0) return <tr><td colSpan={7} style={{ textAlign:'center', padding:40, color:'var(--ink3)' }}>No products found</td></tr>
+                          if (remaining.length > 0) grouped.push({ label: isCakes ? 'Whole Cakes' : 'Other', items: remaining })
+                          if (grouped.length === 0) return <tr><td colSpan={7} style={{ textAlign:'center', padding:40, color:'var(--ink3)' }}>{isCakes ? 'No whole cakes in stock. They appear here when production is logged.' : 'No products found'}</td></tr>
                           return grouped.map(grp => [
                             <tr key={grp.label + '-header'}>
                               <td colSpan={7} style={{ background:'var(--surface2)', padding:'10px 14px', fontSize:14, letterSpacing:'1px', textTransform:'uppercase', color:'var(--ink)', fontFamily:"'Hanken Grotesk', var(--display), sans-serif", fontWeight:800, borderTop:'3px solid var(--kk-green)' }}>
@@ -732,11 +764,13 @@ export default function Inventory() {
                                   style={{ cursor: 'pointer', background: isSelected ? 'var(--surface2)' : '' }}>
                                   <td><span className="code-tag">{p.code}</span></td>
                                   <td style={{ fontWeight: 500 }}>{p.name}</td>
+                                  {!isCakes && <>
                                   <td style={{ color: 'var(--blue)', fontWeight: 600 }}>{packedPacks} <span style={{ fontWeight: 400, color: 'var(--ink3)', fontSize: 11 }}>packs of {packSize} ({packedPacks * packSize} units)</span></td>
                                   <td style={{ color: 'var(--kk-green)', fontWeight: 600 }}>
                                     {(() => { const f = frozenDisplay(p.code, frozenUnits); return <>{f.qty} <span style={{ fontWeight: 400, color: 'var(--ink3)', fontSize: 11 }}>{f.label}{f.label !== 'units' ? ' (' + frozenUnits + ' units)' : ''}</span></> })()}
                                   </td>
-                                  <td style={{ fontWeight: 600, color: 'var(--' + cls + ')' }}>{p.units}</td>
+                                  </>}
+                                  <td style={{ fontWeight: 600, color: 'var(--' + cls + ')' }}>{p.units}{isCakes && <span style={{ fontWeight: 400, color: 'var(--ink3)', fontSize: 11 }}> {p.units === 1 ? 'cake' : 'cakes'}</span>}</td>
                                   <td><span className={'badge badge-' + cls}>{label}</span></td>
                                   {(isAdmin || isKitchen) && <td><button onClick={e => { e.stopPropagation(); setEditItem(p); setEditVal(String(p.units)); setEditFreezerVal(String(p.freezer_units ?? p.units)); setEditPackedVal(String(p.packed_units ?? 0)); }} className="btn btn-secondary btn-sm">edit</button></td>}
                                 </tr>
@@ -755,6 +789,7 @@ export default function Inventory() {
                           <div className="card-title" style={{ margin: 0 }}><span className="code-tag">{selectedProduct}</span> History</div>
                           {selectedProductData && (
                             <div style={{ marginTop: 8, display: 'flex', gap: 16 }}>
+                              {!isCakes && <>
                               <div>
                                 <div style={{ fontSize: 9, letterSpacing: 2, color: 'var(--ink3)', textTransform: 'uppercase', fontFamily: 'var(--mono)' }}>Packed</div>
                                 <div style={{ fontSize: 24, fontFamily: 'var(--display)', fontWeight: 800, color: 'var(--blue)', lineHeight: 1 }}>{selectedProductData.packed_units ?? 0}</div>
@@ -767,6 +802,7 @@ export default function Inventory() {
                                 </div>
                                 <div style={{ fontSize: 10, color: 'var(--ink3)' }}>{frozenDisplay(selectedProduct, selectedProductData.freezer_units).label}</div>
                               </div>
+                              </>}
                               <div>
                                 <div style={{ fontSize: 9, letterSpacing: 2, color: 'var(--ink3)', textTransform: 'uppercase', fontFamily: 'var(--mono)' }}>Total</div>
                                 <div style={{ fontSize: 24, fontFamily: 'var(--display)', fontWeight: 800, color: 'var(--ink2)', lineHeight: 1 }}>{selectedProductData.units}</div>
@@ -1189,6 +1225,21 @@ export default function Inventory() {
         )}
       </div>
 
+      {addCake && (
+        <div className="modal-bg" onClick={e => e.target === e.currentTarget && setAddCake(null)}>
+          <div className="modal">
+            <button className="modal-close" onClick={() => setAddCake(null)}>×</button>
+            <div className="modal-title">ADD CAKES IN STOCK</div>
+            <div style={{ fontSize: 12, color: 'var(--ink3)', marginBottom: 12 }}>For cakes already in the freezer. Newly made cakes go through Production, which also deducts the slabs, filling and frosting.</div>
+            <CakeBuilder pickCake code={addCake.code} onChange={code => setAddCake(a => ({ ...a, code }))} stock={products.find(p => p.code === menuCode(addCake.code))?.units || 0} />
+            <div className="field"><label>How many do you have in total?</label>
+              <input type="number" min="0" value={addCake.qty} onChange={e => setAddCake(a => ({ ...a, qty: e.target.value }))} style={{ fontSize: 20, textAlign: 'center' }} />
+            </div>
+            <button className="btn btn-primary btn-full" onClick={saveAddCake}>Save count</button>
+          </div>
+        </div>
+      )}
+
       {editItem && (
         <div className="modal-bg" onClick={e => e.target === e.currentTarget && setEditItem(null)}>
           <div className="modal">
@@ -1197,9 +1248,13 @@ export default function Inventory() {
             <div style={{ background: 'var(--surface2)', padding: 14, borderRadius: 3, marginBottom: 16 }}>
               <div style={{ fontSize: 10, color: 'var(--ink3)', letterSpacing: 1, textTransform: 'uppercase' }}>{editItem.code || editItem.name}</div>
               <div style={{ fontSize: 12, color: 'var(--ink2)', marginTop: 2 }}>{editItem.name || editItem.code}</div>
-              <div style={{ fontFamily: 'var(--display)', fontSize: 28, marginTop: 4 }}>{(tab==='fg'||tab==='wip')?editItem.units:editItem.stock} {tab==='rm'?editItem.unit:(tab==='wip'?(editItem.wip_unit==='ea'?'ea':'g'):'units')}</div>
+              <div style={{ fontFamily: 'var(--display)', fontSize: 28, marginTop: 4 }}>{(isFG||tab==='wip')?editItem.units:editItem.stock} {tab==='rm'?editItem.unit:(tab==='wip'?(editItem.wip_unit==='ea'?'ea':'g'):isCakes?'cakes':'units')}</div>
             </div>
-            {tab === 'fg' ? (() => {
+            {isCakes ? (
+              <div className="field"><label>Cakes in stock</label>
+                <input type="number" value={editVal} onChange={e => setEditVal(e.target.value)} step="1" style={{ fontSize: 20, textAlign: 'center' }} autoFocus />
+              </div>
+            ) : tab === 'fg' ? (() => {
               const ps = PACK_SIZE[editItem.code] || 1
               const freezer = parseFloat(editFreezerVal) || 0
               const packed = parseFloat(editPackedVal) || 0

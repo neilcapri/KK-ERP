@@ -17,8 +17,8 @@ import { SLAB_WEIGHT_G } from '../lib/wipCosting'
 // lib/rawMaterialAlias.js — so Production and Costing never drift apart.
 import { resolveRMName } from '../lib/rawMaterialAlias'
 import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, BATCH_YIELD, loadProductConfig } from '../lib/productConfig'
-import { CUSTOM_CAKE_CODE, isBuiltCake, cakeRecipe, ensureCakes, menuCode, codeFromSelect } from '../lib/cakes'
-import CakeBuilder, { ONE_CAKE_VALUE, oneCakeSelectValue } from '../components/CakeBuilder'
+import { CUSTOM_CAKE_CODE, isBuiltCake, cakeRecipe, cakePrice, ensureCakes, menuCode, codeFromSelect } from '../lib/cakes'
+import { CakeForm, ONE_CAKE_VALUE, oneCakeSelectValue } from '../components/CakeBuilder'
 
 // Tray / log / cake yields and pack sizes now live in the products table (units_per_pack,
 // tray_yield, log_yield, cake_yield) — see lib/productConfig.js. Edit them there, not here.
@@ -868,6 +868,8 @@ export default function Production() {
   const rejected = parseInt(form.rejectedUnits) || 0
   const totalOut = parseInt(form.outputUnits) || 0
   const goodUnits = totalOut - rejected
+  const cakeProduct = products.find(p => p.code === menuCode(form.code))
+  const cakeValue = cakeProduct ? productionValueFor(cakeProduct) : cakePrice(menuCode(form.code))
 
   return (
     <>
@@ -911,11 +913,16 @@ export default function Production() {
               </div>
               {isBuiltCake(form.code) ? (
                 <>
-                  <CakeBuilder pickCake code={form.code} onChange={handleCodeChange} stock={products.find(p => p.code === form.code)?.units || 0} />
                   <div className="field">
-                    <label>How many cakes?</label>
+                    <label>How many custom cakes?</label>
                     <input type="number" value={form.inputQty} onChange={e => handleQtyChange(e.target.value)} placeholder="0" />
                   </div>
+                  <CakeForm code={form.code} onChange={handleCodeChange} stock={cakeProduct?.units || 0}>
+                    {totalOut > 0 && <>
+                      <div style={{ marginTop: 4 }}>Will deduct: {cakeRecipe(menuCode(form.code)).map(r => (products.find(p => p.code === r.wip_code)?.name || r.wip_code) + ' — ' + r.qty_per_unit * totalOut + (r.unit === 'ea' ? ' ea' : 'g')).join('  ·  ')}</div>
+                      {isAdmin && <div style={{ marginTop: 4, fontWeight: 700, color: 'var(--kk-peach)' }}>Value: ${cakeValue}/cake × {totalOut} = ${(cakeValue * totalOut).toFixed(0)}</div>}
+                    </>}
+                  </CakeForm>
                 </>
               ) : (
                 <div className="field-row">
@@ -1388,7 +1395,7 @@ export default function Production() {
                 <ProductOptions products={products} />
               </select>
             </div>
-            <CakeBuilder pickCake code={schedForm.product_code} onChange={handleSchedProductChange} />
+            <CakeForm code={schedForm.product_code} onChange={handleSchedProductChange} />
             <div className="field-row">
               <div className="field" style={{margin:0}}>
                 <label>Input Type</label>
@@ -1447,7 +1454,7 @@ export default function Production() {
                 <ProductOptions products={products} />
               </select>
             </div>
-            <CakeBuilder pickCake code={editForm.product_code} onChange={handleEditProductChange} />
+            <CakeForm code={editForm.product_code} onChange={handleEditProductChange} />
             <div className="field-row">
               <div className="field" style={{margin:0}}>
                 <label>Input Type</label>
@@ -1495,7 +1502,7 @@ export default function Production() {
   )
 }
 
-// Product dropdown: one Custom Cake entry on top (see CakeBuilder), then products.
+// Product dropdown: one Custom Cake entry on top (see CakeForm), then products.
 function ProductOptions({ products }) {
   return (<>
     <option value={ONE_CAKE_VALUE}>🎂 Custom Cake</option>

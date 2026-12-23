@@ -4,7 +4,8 @@ import { useAuth } from '../context/AuthContext'
 import { PACK_SIZE, STOCK_ALIAS, loadProductConfig } from '../lib/productConfig'
 import { AI_MODEL, replyJSON } from '../lib/aiModel'
 import { BULK_CODES } from './Orders'
-import { isWholeCake } from '../lib/cakes'
+import { isWholeCake, ensureCakes } from '../lib/cakes'
+import FillSlip from '../components/FillSlip'
 import { ensureLatest, OUTDATED_MSG } from '../lib/versionCheck'
 
 // Pack sizes (PACK_SIZE) and the "made from another product's stock" links
@@ -625,6 +626,33 @@ export default function Dispatch() {
     loadData()
   }
 
+  // A slip filled in on screen (FillSlip). Returns true once it is saved.
+  async function saveOnline(slip) {
+    if (slip.date > maxDispatchDate()) { alert(`Dispatch date ${slip.date} is more than 14 days ahead — check the order's date.`); return false }
+    if (!(await ensureLatest())) { alert(OUTDATED_MSG); return false }
+    if (slip.invoice) {
+      const { data: existing } = await supabase.from('dispatches').select('id, date, customer_name').eq('invoice_number', slip.invoice).limit(1)
+      if (existing?.length) {
+        alert(`Invoice #${slip.invoice} already exists for ${existing[0].customer_name} on ${existing[0].date}. Not dispatched — check the invoice number.`)
+        return false
+      }
+    }
+    try { await ensureCakes(slip.items.map(i => i.code)) } catch (err) { alert('NOT dispatched — nothing was changed.\n\n' + err.message); return false }
+    const lines = slip.items.map(i => stockLine({
+      code: i.code, name: products.find(p => p.code === i.code)?.name || i.name,
+      qty: i.qty, type: i.type, unitsDispatched: calcUnits(i.code, i.qty, i.type),
+      productionDate: i.date, productionVerified: i.verified,
+    }))
+    const { data, error } = await supabase.rpc('kk_save_dispatch', {
+      p_request_id: slip.rid, p_date: slip.date, p_customer: slip.customer,
+      p_invoice: slip.invoice || '', p_lines: lines, p_by: profile?.name || 'admin',
+    })
+    if (error) { alert('NOT dispatched — nothing was changed. Your slip is still filled in.\n\n' + rpcMessage(error)); return false }
+    if (data?.duplicate) alert('This slip was already dispatched — it was not saved again.')
+    loadData()
+    return true
+  }
+
   async function deleteDispatch(dispatch) {
     if (!window.confirm(`Delete dispatch for ${dispatch.customer_name || 'unknown'} (Inv #${dispatch.invoice_number || '—'})?\n\nThis will restore stock levels.`)) return
     if (!(await ensureLatest())) { alert(OUTDATED_MSG); return }
@@ -723,13 +751,18 @@ export default function Dispatch() {
         <div><h2>DISPATCH</h2><p>Process orders & packing slips</p></div>
       </div>
       <div className="page-body">
-        <div style={{ display: 'flex', gap: 0, marginBottom: 20, borderBottom: '1px solid var(--border)' }}>
-          {['ai','manual','history'].map(v => (
+        <div style={{ display: 'flex', gap: 0, marginBottom: 20, borderBottom: '1px solid var(--border)', flexWrap: 'wrap' }}>
+          {['fill','ai','manual','history'].map(v => (
             <button key={v} onClick={() => setView(v)} style={{ padding: '10px 20px', border: 'none', background: 'none', cursor: 'pointer', fontFamily: 'var(--mono)', fontSize: 11, letterSpacing: '2px', textTransform: 'uppercase', color: view===v?'var(--ink)':'var(--ink3)', borderBottom: view===v?'2px solid var(--ink)':'2px solid transparent', marginBottom: -1 }}>
-              {v === 'ai' ? '📸 AI Reader' : v === 'manual' ? '✏️ Manual' : '📜 History'}
+              {v === 'fill' ? '📝 Fill Slip' : v === 'ai' ? '📸 AI Reader' : v === 'manual' ? '✏️ Manual' : '📜 History'}
             </button>
           ))}
         </div>
+
+        {view === 'fill' && (
+          <FillSlip products={products} lineType={lineType} newRequestId={newRequestId} saving={savingDispatch}
+            onDispatch={async slip => { let ok = false; await runOnce(async () => { ok = await saveOnline(slip) }); return ok }} />
+        )}
 
         {view === 'ai' && (
           <div className="grid2">

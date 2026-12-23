@@ -9,9 +9,8 @@ import { SLAB_WEIGHT_G } from '../lib/wipCosting'
 // cake-slab WIPs in SLAB_WEIGHT_G, whose recipe is per GRAM of finished slab.
 //
 // Ingredient lines are either a raw material (rm_name = raw_materials.name)
-// or a WIP (rm_name = wip_code = the WIP product code, component_type 'wip').
-// Production skips any row with an empty rm_name, so WIP lines always get
-// rm_name filled in on save.
+// or a WIP (wip_code = the WIP product code, component_type 'wip'). rm_name may
+// only hold names from raw_materials, so it stays empty on a WIP line.
 
 const CUSTOM_CAKE_CODE = 'CSTCK' // no fixed recipe — configured per cake in Production
 const UNITS = ['g', 'kg', 'ml', 'l', 'ea']
@@ -63,7 +62,7 @@ export default function Recipes() {
   function toLine(b) {
     const ingredient = b.rm_name || b.wip_code || ''
     const is_wip = b.component_type === 'wip' || wipCodes.has(ingredient.toLowerCase())
-    return { id: b.id, ingredient, is_wip, qty: String(b.qty_per_unit ?? ''), unit: b.unit || 'g', orig: b, brokenRm: !b.rm_name }
+    return { id: b.id, ingredient, is_wip, qty: String(b.qty_per_unit ?? ''), unit: b.unit || 'g', orig: b, brokenRm: !b.rm_name && !b.wip_code }
   }
 
   function openProduct(code, bomRows = bom) {
@@ -134,7 +133,8 @@ export default function Recipes() {
     try {
       const row = l => ({
         product_code: selected,
-        rm_name: l.ingredient,
+        // keep a name the database already accepted on an unchanged line
+        rm_name: !l.is_wip ? l.ingredient : (l.orig?.rm_name === l.ingredient ? l.ingredient : null),
         qty_per_unit: num(l.qty),
         unit: l.unit,
         component_type: l.is_wip ? 'wip' : (l.orig ? l.orig.component_type : rawType),

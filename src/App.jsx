@@ -15,6 +15,7 @@ import Costing from './pages/Costing'
 import StoreMap from './pages/StoreMap'
 import Invoicing from './pages/Invoicing'
 import Recipes from './pages/Recipes'
+import Trace from './pages/Trace'
 
 function ProtectedRoute({ children, roles }) {
   const { user, profile, loading } = useAuth()
@@ -42,6 +43,7 @@ function AppRoutes() {
         <Route path="expenses" element={<ProtectedRoute roles={['admin']}><Expenses /></ProtectedRoute>} />
         <Route path="costing" element={<ProtectedRoute roles={['admin']}><Costing /></ProtectedRoute>} />
         <Route path="recipes" element={<ProtectedRoute roles={['admin']}><Recipes /></ProtectedRoute>} />
+        <Route path="trace" element={<ProtectedRoute roles={['admin','kitchen']}><Trace /></ProtectedRoute>} />
         <Route path="storemap" element={<ProtectedRoute roles={['admin','kitchen']}><StoreMap /></ProtectedRoute>} />
         <Route path="invoicing" element={<ProtectedRoute roles={['admin']}><Invoicing /></ProtectedRoute>} />
       </Route>

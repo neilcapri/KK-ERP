@@ -20,7 +20,7 @@ import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, BATCH_YIELD, loadProductC
 import { CUSTOM_CAKE_CODE, isBuiltCake, cakeRecipe, cakePrice, ensureCakes, menuCode, codeFromSelect } from '../lib/cakes'
 import { CakeForm, ONE_CAKE_VALUE, oneCakeSelectValue } from '../components/CakeBuilder'
 import LotPicker, { LotsModal, lotRows, isMissingTable, LOTS_SQL_MSG } from '../components/LotPicker'
-import { printProductionSlips } from '../lib/productionSlip'
+import SlipBuilder from '../components/SlipBuilder'
 
 // Tray / log / cake yields and pack sizes now live in the products table (units_per_pack,
 // tray_yield, log_yield, cake_yield) — see lib/productConfig.js. Edit them there, not here.
@@ -224,6 +224,8 @@ export default function Production() {
   const [lots, setLots] = useState({})
   const [withLots, setWithLots] = useState(new Set())
   const [lotsBatch, setLotsBatch] = useState(null)
+  const [slip, setSlip] = useState(null) // the production slip being checked in Log Batch
+  const [savedSlip, setSavedSlip] = useState(null) // id of the last one saved
 
   const [form, setForm] = useState({
     date: new Date().toISOString().split('T')[0],
@@ -499,6 +501,7 @@ export default function Production() {
     const forcedType = isBuiltCake(code) ? 'units' : form.inputType
     setForm(f => ({ ...f, code, inputType: forcedType }))
     setLots({}) // lots belong to the product that was picked
+    setSlip(null)
     if (code && form.inputQty) {
       const out = calcOutput(code, forcedType, form.inputQty)
       setForm(f => ({ ...f, outputUnits: String(out) }))
@@ -722,6 +725,7 @@ export default function Production() {
     setForm({ date: new Date().toISOString().split('T')[0], code: '', inputType: 'units', inputQty: '', outputUnits: '', rejectedUnits: '', rejectionReason: '', notes: '' })
     setRmWarnings([])
     setLots({})
+    if (slip) { setSavedSlip(slip.id); setSlip({ saved: true }) }
     loadData()
   }
 
@@ -865,17 +869,22 @@ export default function Production() {
     const code = s.product_code === CUSTOM_CAKE_CODE ? '' : s.product_code
     setForm({ date: new Date().toISOString().split('T')[0], code, inputType: byBatch ? 'units' : (s.input_type || 'trays'), inputQty: byBatch ? '' : String(s.planned_input), outputUnits: byBatch ? '' : String(plannedOut), rejectedUnits: '', rejectionReason: '', notes: s.notes || '' })
     setLots({})
+    setSlip(null)
     setView('log')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  // The batch slip for the kitchen, one page per product (lib/productionSlip.js)
-  function printSlips(rows) {
-    if (!rows.length) { alert('Nothing left to make on this day. Use Slip on a row to print that one.'); return }
-    printProductionSlips(rows.map(s => ({
-      code: s.product_code, name: s.product_name, date: s.scheduled_date, input: s.planned_input, inputType: s.input_type,
-      output: s.planned_output || calcOutput(s.product_code, s.input_type, s.planned_input), notes: s.notes,
-    })))
+  // From the Production Slip tab, filled online or read from a photo: open Log
+  // Batch with it filled in, to check and save. Batches are logged in units.
+  function logFromSlip(r) {
+    const asUnits = r.inputType === 'batches'
+    setForm({ date: r.date, code: r.code, inputType: asUnits ? 'units' : r.inputType, inputQty: String(asUnits ? r.output : r.input), outputUnits: String(r.output), rejectedUnits: r.rejected ? String(r.rejected) : '', rejectionReason: '', notes: r.notes || '' })
+    setLots(r.lots || {})
+    setSlip({ id: r.id, code: r.code, flags: r.flags || [] })
+    setLog([])
+    checkRM(r.code, r.output).then(setRmWarnings)
+    setView('log')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
   async function deleteSchedule(id, productCode) {
@@ -933,11 +942,11 @@ export default function Production() {
       </div>
 
       <div className="page-body">
-        <div style={{ display: 'flex', gap: 0, marginBottom: 20, borderBottom: '1px solid var(--border)' }}>
-          {['log','schedule','rmusage','history'].map(v => (
+        <div style={{ display: 'flex', gap: 0, marginBottom: 20, borderBottom: '1px solid var(--border)', overflowX: 'auto', overflowY: 'hidden' }}>
+          {['log','slip','schedule','rmusage','history'].map(v => (
             <button key={v} onClick={() => setView(v)}
-              style={{ padding: '10px 20px', border: 'none', background: 'none', cursor: 'pointer', fontFamily: 'var(--mono)', fontSize: 11, letterSpacing: '2px', textTransform: 'uppercase', color: view===v?'var(--ink)':'var(--ink3)', borderBottom: view===v?'2px solid var(--ink)':'2px solid transparent', marginBottom: -1 }}>
-              {v === 'log' ? '📝 Log Batch' : v === 'schedule' ? '📅 Schedule' : v === 'rmusage' ? '🧴 RM Usage' : '📜 History'}
+              style={{ padding: '10px 20px', border: 'none', background: 'none', cursor: 'pointer', fontFamily: 'var(--mono)', fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0, letterSpacing: '2px', textTransform: 'uppercase', color: view===v?'var(--ink)':'var(--ink3)', borderBottom: view===v?'2px solid var(--ink)':'2px solid transparent', marginBottom: -1 }}>
+              {v === 'log' ? '📝 Log Batch' : v === 'slip' ? '🖨 Production Slip' : v === 'schedule' ? '📅 Schedule' : v === 'rmusage' ? '🧴 RM Usage' : '📜 History'}
             </button>
           ))}
         </div>
@@ -946,6 +955,13 @@ export default function Production() {
           <div className="grid2">
             <div className="card">
               <div className="card-title">Log Production Batch</div>
+              {slip && (
+                <div className={'alert ' + (slip.saved ? 'alert-green' : slip.flags.length ? 'alert-amber' : 'alert-green')} style={{ flexDirection: 'column', gap: 6 }}>
+                  <strong>{slip.saved ? 'Slip saved.' : 'Production slip for ' + slip.code + '. Check it, then save below.'}</strong>
+                  {!slip.saved && slip.flags.map((f, i) => <div key={i} style={{ fontSize: 13 }}>• {f}</div>)}
+                  <button className="btn btn-secondary btn-sm" onClick={() => setView('slip')}>← Back to slips</button>
+                </div>
+              )}
               <div style={{ background: 'var(--blue-l)', padding: '8px 12px', borderRadius: 6, marginBottom: 14, fontSize: 11, color: 'var(--blue)' }}>
                 📦 Production goes to <strong>freezer stock</strong>. RMs deducted for full batch. Only good units added to freezer.
               </div>
@@ -1038,10 +1054,6 @@ export default function Production() {
                 </div>
               )}
               {form.code && <LotPicker code={menuCode(form.code)} date={form.date} output={totalOut} value={lots} onChange={setLots} />}
-              {form.code && totalOut > 0 && (
-                <button type="button" className="btn btn-secondary btn-sm" style={{ marginBottom: 14 }}
-                  onClick={() => printProductionSlips([{ code: menuCode(form.code), name: products.find(p => p.code === menuCode(form.code))?.name, date: form.date, input: form.inputQty, inputType: form.inputType, output: totalOut, notes: form.notes }])}>🖨 Print Slip</button>
-              )}
               <div className="field"><label>Notes</label><textarea value={form.notes} onChange={e => setForm(f=>({...f,notes:e.target.value}))} placeholder="Batch notes..." rows={2} /></div>
               <button className="btn btn-green btn-full" onClick={saveProduction}>✓ Save & Update Freezer Stock</button>
               {log.length > 0 && (
@@ -1109,6 +1121,13 @@ export default function Production() {
             </div>
           </div>
         )}
+
+        {/* Kept on the page while another tab is open, so a photo being read isn't lost */}
+        <div style={{ display: view === 'slip' ? 'block' : 'none' }}>
+          <SlipBuilder products={products} calcOutput={calcOutput} packsDisplay={packsDisplay} onLog={logFromSlip} savedId={savedSlip}>
+            <ProductOptions products={products} />
+          </SlipBuilder>
+        </div>
 
         {view === 'rmusage' && (
           <div className="grid2">
@@ -1250,8 +1269,6 @@ export default function Production() {
                         <div style={{ fontFamily: 'var(--display)', fontSize: 14, letterSpacing: 2, color: 'var(--kk-cream)' }}>
                           {new Date(date + 'T12:00:00').toLocaleDateString('en-CA', { weekday: 'long', month: 'long', day: 'numeric' }).toUpperCase()}
                         </div>
-                        <button onClick={() => printSlips(rows.filter(s => s.status === 'planned' || s.status === 'in_progress'))}
-                          style={{ marginLeft: 'auto', marginRight: 16, background: 'var(--kk-cream)', border: 'none', color: 'var(--kk-green)', borderRadius: 4, padding: '7px 14px', fontSize: 12, fontWeight: 700, cursor: 'pointer', fontFamily: 'var(--display)' }}>🖨 Print Slips</button>
                         <DailyTotal rows={rows} products={products} isAdmin={isAdmin} />
                       </div>
                       <div className="table-wrap" style={{ border: '1px solid var(--border)', borderTop: 'none', borderRadius: '0 0 6px 6px', overflow: 'hidden' }}>
@@ -1264,7 +1281,7 @@ export default function Production() {
                               <ScheduleRow key={s.id} s={s} statusColors={statusColors}
                                 rmStatus={schedProjection === null ? null : (s.status === 'planned' || s.status === 'in_progress') ? (schedProjection.byId[s.id] || []) : 'na'}
                                 onStatusChange={updateScheduleStatus} onDelete={deleteSchedule}
-                                onEdit={openEditModal} onSlip={() => printSlips([s])} calcOutput={calcOutput} onStart={startFromSchedule} />
+                                onEdit={openEditModal} calcOutput={calcOutput} onStart={startFromSchedule} />
                             ))}
                           </tbody>
                         </table>
@@ -1603,7 +1620,7 @@ function shortBy(needed, have, decimals, unitLabel) {
   return gap > 0 ? gap.toFixed(decimals) + unitLabel : null
 }
 
-function ScheduleRow({ s, rmStatus, statusColors, onStatusChange, onDelete, onEdit, onSlip, calcOutput, onStart }) {
+function ScheduleRow({ s, rmStatus, statusColors, onStatusChange, onDelete, onEdit, calcOutput, onStart }) {
   const { isAdmin } = useAuth()
   const [batchValue, setBatchValue] = useState(null)
 
@@ -1654,7 +1671,6 @@ function ScheduleRow({ s, rmStatus, statusColors, onStatusChange, onDelete, onEd
           {(s.status === 'planned' || s.status === 'in_progress') && (
             <button onClick={() => onStart(s)} style={{ background:'#E79B81', border:'none', color:'#fff', borderRadius:3, padding:'3px 8px', fontSize:11, cursor:'pointer', fontFamily:'var(--display)', fontWeight:700 }}>▶ Run</button>
           )}
-          <button onClick={onSlip} style={{ background:'none', border:'1px solid var(--kk-green)', color:'var(--kk-green)', borderRadius:3, padding:'3px 8px', fontSize:11, cursor:'pointer', fontFamily:'var(--display)' }}>🖨 Slip</button>
           <button onClick={() => onEdit(s)} style={{ background:'var(--kk-green)', border:'none', color:'#fff', borderRadius:3, padding:'3px 8px', fontSize:11, cursor:'pointer', fontFamily:'var(--display)' }}>Edit</button>
           <button onClick={() => onDelete(s.id, s.product_code)} style={{ background:'none', border:'1px solid var(--red)', color:'var(--red)', borderRadius:3, padding:'3px 8px', fontSize:11, cursor:'pointer', fontFamily:'var(--display)' }}>Del</button>
         </div>

@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase'
 import { useSearchParams } from 'react-router-dom'
 import * as XLSX from 'xlsx-js-style'
 import { useAuth } from '../context/AuthContext'
+import BackupExport from '../components/BackupExport'
 import { loadLapsedCustomers, summarize, BUCKETS } from '../lib/lapsedCustomers'
 
 function lastNMonths(n) {
@@ -447,7 +448,7 @@ export default function Reports() {
   }, [])
 
   const tabs = [{ key: 'labour', label: '📊 Labour vs Production' }, { key: 'customer', label: '🏪 Customer Performance' }, { key: 'product', label: '📦 Product Performance' }]
-  if (isAdmin) tabs.push({ key: 'lapsed', label: '🔔 Lapsed Customers' })
+  if (isAdmin) tabs.push({ key: 'lapsed', label: '🔔 Lapsed Customers' }, { key: 'backup', label: '💾 Backup' })
 
   return (
     <div>
@@ -465,6 +466,7 @@ export default function Reports() {
         {tab === 'customer' && <CustomerReport />}
         {tab === 'product' && <ProductReport />}
         {tab === 'lapsed' && isAdmin && <LapsedCustomersReport />}
+        {tab === 'backup' && isAdmin && <BackupExport />}
       </div>
     </div>
   )

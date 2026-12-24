@@ -10,7 +10,7 @@ import { supabase } from '../lib/supabase'
 const TABLES = [
   ['orders', 'Orders'], ['order_items', 'Order Items'], ['customers', 'Customers'], ['customer_prices', 'Customer Prices'],
   ['dispatches', 'Dispatches'], ['dispatch_items', 'Dispatch Items'],
-  ['productions', 'Productions'], ['production_schedule', 'Production Schedule'], ['packing_runs', 'Packing Runs'],
+  ['productions', 'Productions'], ['production_lots', 'Production Lots'], ['production_schedule', 'Production Schedule'], ['packing_runs', 'Packing Runs'],
   ['products', 'Products'], ['bom', 'Recipes (BOM)'], ['packaging_bom', 'Packaging BOM'],
   ['raw_materials', 'Raw Materials'], ['sourcing', 'Sourcing'], ['suppliers', 'Suppliers'],
   ['stock_adjustments', 'Stock Adjustments'], ['stock_movements', 'Stock Movements'],

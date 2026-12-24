@@ -19,6 +19,8 @@ import { resolveRMName } from '../lib/rawMaterialAlias'
 import { PACK_SIZE, TRAY_YIELD, LOG_YIELD, CAKE_YIELD, BATCH_YIELD, loadProductConfig } from '../lib/productConfig'
 import { CUSTOM_CAKE_CODE, isBuiltCake, cakeRecipe, cakePrice, ensureCakes, menuCode, codeFromSelect } from '../lib/cakes'
 import { CakeForm, ONE_CAKE_VALUE, oneCakeSelectValue } from '../components/CakeBuilder'
+import LotPicker, { LotsModal, lotRows, isMissingTable, LOTS_SQL_MSG } from '../components/LotPicker'
+import { printProductionSlips } from '../lib/productionSlip'
 
 // Tray / log / cake yields and pack sizes now live in the products table (units_per_pack,
 // tray_yield, log_yield, cake_yield) — see lib/productConfig.js. Edit them there, not here.
@@ -217,6 +219,12 @@ export default function Production() {
   // { byId: { [scheduleId]: warns[] }, summary: [...] } — see projectSchedule().
   const [schedProjection, setSchedProjection] = useState(null)
 
+  // Ingredient lots picked for the batch being logged, the saved batches that have
+  // some, and the saved batch whose lots are being edited (see components/LotPicker.jsx).
+  const [lots, setLots] = useState({})
+  const [withLots, setWithLots] = useState(new Set())
+  const [lotsBatch, setLotsBatch] = useState(null)
+
   const [form, setForm] = useState({
     date: new Date().toISOString().split('T')[0],
     code: '', inputType: 'units', inputQty: '', outputUnits: '',
@@ -239,8 +247,21 @@ export default function Production() {
     setProducts(p.data || [])
     setSchedule(s.data || [])
     setHistory(h.data || [])
+    markLots(h.data || [])
     setRmList(rm.data || [])
     setLoading(false)
+  }
+
+  // Which of these batches have any lots recorded, for the buttons in History
+  async function markLots(batches) {
+    const ids = batches.map(b => b.id)
+    const has = new Set()
+    for (let i = 0; i < ids.length; i += 50) {
+      const { data, error } = await supabase.from('production_lots').select('production_id').in('production_id', ids.slice(i, i + 50))
+      if (error) return
+      ;(data || []).forEach(r => has.add(r.production_id))
+    }
+    setWithLots(prev => new Set([...[...prev].filter(id => !ids.includes(id)), ...has]))
   }
 
   function calcOutput(code, inputType, qty) {
@@ -381,6 +402,7 @@ export default function Production() {
       .order('date', { ascending: false })
       .order('created_at', { ascending: false })
     setHistorySearchResults(data || [])
+    markLots(data || [])
     setHistorySearchLoading(false)
   }
 
@@ -476,6 +498,7 @@ export default function Production() {
     // A cake's "input" is just a headcount, not trays/loaves/etc.
     const forcedType = isBuiltCake(code) ? 'units' : form.inputType
     setForm(f => ({ ...f, code, inputType: forcedType }))
+    setLots({}) // lots belong to the product that was picked
     if (code && form.inputQty) {
       const out = calcOutput(code, forcedType, form.inputQty)
       setForm(f => ({ ...f, outputUnits: String(out) }))
@@ -669,14 +692,26 @@ export default function Production() {
       }
     }
 
-    await supabase.from('productions').insert({
+    const { data: saved, error: saveError } = await supabase.from('productions').insert({
       date, product_code: code, product_name: prod?.name || code,
       input_qty: parseFloat(inputQty), input_type: inputType,
       output_units: goodUnits,
       rejected_units: rejected || 0,
       rejection_reason: rejected > 0 ? rejectionReason : null,
       notes, created_by_name: profile?.name
-    })
+    }).select('id').single()
+    if (saveError) {
+      addLog('❌ Stock was updated but the batch entry was NOT saved: ' + saveError.message, 'err')
+      alert('Stock was updated, but the batch entry was not saved.\n\nDo not press Save again, or the stock will change twice. Tell an admin.\n\n' + saveError.message)
+      return
+    }
+    // ── Ingredient lots, for the Trace page ──
+    const lotsToSave = lotRows(lots, saved.id, profile?.name)
+    if (lotsToSave.length) {
+      const { error: lotError } = await supabase.from('production_lots').insert(lotsToSave)
+      if (lotError) addLog('⚠️ Batch saved, but its lots were not: ' + (isMissingTable(lotError) ? LOTS_SQL_MSG : lotError.message) + ' Add them in History.', 'warn')
+      else addLog('✓ ' + lotsToSave.length + ' lot' + (lotsToSave.length === 1 ? '' : 's') + ' recorded', 'ok')
+    } else addLog('⚠️ No ingredient lots recorded for this batch. Add them in History.', 'warn')
     await supabase.from('activity').insert({
       type: 'production',
       title: code + ': +' + goodUnits + ' units frozen' + (rejected > 0 ? ' (' + rejected + ' rejected)' : ''),
@@ -686,6 +721,7 @@ export default function Production() {
     addLog('✓ Production saved!', 'ok')
     setForm({ date: new Date().toISOString().split('T')[0], code: '', inputType: 'units', inputQty: '', outputUnits: '', rejectedUnits: '', rejectionReason: '', notes: '' })
     setRmWarnings([])
+    setLots({})
     loadData()
   }
 
@@ -828,8 +864,18 @@ export default function Production() {
     // the kitchen picks the actual cake.
     const code = s.product_code === CUSTOM_CAKE_CODE ? '' : s.product_code
     setForm({ date: new Date().toISOString().split('T')[0], code, inputType: byBatch ? 'units' : (s.input_type || 'trays'), inputQty: byBatch ? '' : String(s.planned_input), outputUnits: byBatch ? '' : String(plannedOut), rejectedUnits: '', rejectionReason: '', notes: s.notes || '' })
+    setLots({})
     setView('log')
     window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  // The batch slip for the kitchen, one page per product (lib/productionSlip.js)
+  function printSlips(rows) {
+    if (!rows.length) { alert('Nothing left to make on this day. Use Slip on a row to print that one.'); return }
+    printProductionSlips(rows.map(s => ({
+      code: s.product_code, name: s.product_name, date: s.scheduled_date, input: s.planned_input, inputType: s.input_type,
+      output: s.planned_output || calcOutput(s.product_code, s.input_type, s.planned_input), notes: s.notes,
+    })))
   }
 
   async function deleteSchedule(id, productCode) {
@@ -903,7 +949,7 @@ export default function Production() {
               <div style={{ background: 'var(--blue-l)', padding: '8px 12px', borderRadius: 6, marginBottom: 14, fontSize: 11, color: 'var(--blue)' }}>
                 📦 Production goes to <strong>freezer stock</strong>. RMs deducted for full batch. Only good units added to freezer.
               </div>
-              <div className="field"><label>Date</label><input type="date" value={form.date} onChange={e => setForm(f=>({...f,date:e.target.value}))} /></div>
+              <div className="field"><label>Date</label><input type="date" value={form.date} onChange={e => { setForm(f=>({...f,date:e.target.value})); setLots({}) }} /></div>
               <div className="field">
                 <label>Product</label>
                 <select style={selectStyle} value={oneCakeSelectValue(form.code)} onChange={e => handleCodeChange(codeFromSelect(e.target.value, form.code))}>
@@ -990,6 +1036,11 @@ export default function Production() {
                   <strong>⚠️ Insufficient RM stock:</strong>
                   {rmWarnings.map((w,i) => <div key={i} style={{fontSize:11}}>{w.rm}: need {w.needed}, have {w.have}{w.short && <strong>, short {w.short}</strong>}</div>)}
                 </div>
+              )}
+              {form.code && <LotPicker code={menuCode(form.code)} date={form.date} output={totalOut} value={lots} onChange={setLots} />}
+              {form.code && totalOut > 0 && (
+                <button type="button" className="btn btn-secondary btn-sm" style={{ marginBottom: 14 }}
+                  onClick={() => printProductionSlips([{ code: menuCode(form.code), name: products.find(p => p.code === menuCode(form.code))?.name, date: form.date, input: form.inputQty, inputType: form.inputType, output: totalOut, notes: form.notes }])}>🖨 Print Slip</button>
               )}
               <div className="field"><label>Notes</label><textarea value={form.notes} onChange={e => setForm(f=>({...f,notes:e.target.value}))} placeholder="Batch notes..." rows={2} /></div>
               <button className="btn btn-green btn-full" onClick={saveProduction}>✓ Save & Update Freezer Stock</button>
@@ -1199,6 +1250,8 @@ export default function Production() {
                         <div style={{ fontFamily: 'var(--display)', fontSize: 14, letterSpacing: 2, color: 'var(--kk-cream)' }}>
                           {new Date(date + 'T12:00:00').toLocaleDateString('en-CA', { weekday: 'long', month: 'long', day: 'numeric' }).toUpperCase()}
                         </div>
+                        <button onClick={() => printSlips(rows.filter(s => s.status === 'planned' || s.status === 'in_progress'))}
+                          style={{ marginLeft: 'auto', marginRight: 16, background: 'var(--kk-cream)', border: 'none', color: 'var(--kk-green)', borderRadius: 4, padding: '7px 14px', fontSize: 12, fontWeight: 700, cursor: 'pointer', fontFamily: 'var(--display)' }}>🖨 Print Slips</button>
                         <DailyTotal rows={rows} products={products} isAdmin={isAdmin} />
                       </div>
                       <div className="table-wrap" style={{ border: '1px solid var(--border)', borderTop: 'none', borderRadius: '0 0 6px 6px', overflow: 'hidden' }}>
@@ -1211,7 +1264,7 @@ export default function Production() {
                               <ScheduleRow key={s.id} s={s} statusColors={statusColors}
                                 rmStatus={schedProjection === null ? null : (s.status === 'planned' || s.status === 'in_progress') ? (schedProjection.byId[s.id] || []) : 'na'}
                                 onStatusChange={updateScheduleStatus} onDelete={deleteSchedule}
-                                onEdit={openEditModal} calcOutput={calcOutput} onStart={startFromSchedule} />
+                                onEdit={openEditModal} onSlip={() => printSlips([s])} calcOutput={calcOutput} onStart={startFromSchedule} />
                             ))}
                           </tbody>
                         </table>
@@ -1284,6 +1337,10 @@ export default function Production() {
                               <td style={{ padding: '10px 14px', fontSize: 11, color: 'var(--ink3)' }}>{h.created_by_name}</td>
                               <td style={{ padding: '10px 14px', fontSize: 11, color: 'var(--ink3)' }}>{h.notes}</td>
                               <td style={{ padding: '10px 14px' }}>
+                                <button onClick={() => setLotsBatch(h)}
+                                  style={{ background: withLots.has(h.id) ? 'var(--green-l)' : 'none', border: '1px solid var(--green)', color: 'var(--green)', borderRadius: 3, padding: '3px 8px', marginRight: 6, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--mono)', whiteSpace: 'nowrap' }}>
+                                  {withLots.has(h.id) ? '✓ Lots' : '+ Lots'}
+                                </button>
                                 <button onClick={() => deleteProduction(h)} disabled={deletingId === h.id}
                                   style={{ background: 'none', border: '1px solid var(--red)', color: 'var(--red)', borderRadius: 3, padding: '3px 8px', fontSize: 11, cursor: 'pointer', fontFamily: 'var(--mono)', opacity: deletingId === h.id ? 0.5 : 1 }}>
                                   {deletingId === h.id ? '...' : 'Del'}
@@ -1363,6 +1420,10 @@ export default function Production() {
                               <td style={{ padding: '10px 14px', fontSize: 11, color: 'var(--ink3)' }}>{h.created_by_name}</td>
                               <td style={{ padding: '10px 14px', fontSize: 11, color: 'var(--ink3)' }}>{h.notes}</td>
                               <td style={{ padding: '10px 14px' }}>
+                                <button onClick={() => setLotsBatch(h)}
+                                  style={{ background: withLots.has(h.id) ? 'var(--green-l)' : 'none', border: '1px solid var(--green)', color: 'var(--green)', borderRadius: 3, padding: '3px 8px', marginRight: 6, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--mono)', whiteSpace: 'nowrap' }}>
+                                  {withLots.has(h.id) ? '✓ Lots' : '+ Lots'}
+                                </button>
                                 <button onClick={() => deleteProduction(h)} disabled={deletingId === h.id}
                                   style={{ background: 'none', border: '1px solid var(--red)', color: 'var(--red)', borderRadius: 3, padding: '3px 8px', fontSize: 11, cursor: 'pointer', fontFamily: 'var(--mono)', opacity: deletingId === h.id ? 0.5 : 1 }}>
                                   {deletingId === h.id ? '...' : 'Del'}
@@ -1380,6 +1441,9 @@ export default function Production() {
           </div>
         )}
       </div>
+
+      {lotsBatch && <LotsModal batch={lotsBatch} by={profile?.name} onClose={() => setLotsBatch(null)}
+        onSaved={() => { markLots([lotsBatch]); setLotsBatch(null) }} />}
 
       {/* ADD SCHEDULE MODAL */}
       {showScheduleModal && (
@@ -1539,7 +1603,7 @@ function shortBy(needed, have, decimals, unitLabel) {
   return gap > 0 ? gap.toFixed(decimals) + unitLabel : null
 }
 
-function ScheduleRow({ s, rmStatus, statusColors, onStatusChange, onDelete, onEdit, calcOutput, onStart }) {
+function ScheduleRow({ s, rmStatus, statusColors, onStatusChange, onDelete, onEdit, onSlip, calcOutput, onStart }) {
   const { isAdmin } = useAuth()
   const [batchValue, setBatchValue] = useState(null)
 
@@ -1590,6 +1654,7 @@ function ScheduleRow({ s, rmStatus, statusColors, onStatusChange, onDelete, onEd
           {(s.status === 'planned' || s.status === 'in_progress') && (
             <button onClick={() => onStart(s)} style={{ background:'#E79B81', border:'none', color:'#fff', borderRadius:3, padding:'3px 8px', fontSize:11, cursor:'pointer', fontFamily:'var(--display)', fontWeight:700 }}>▶ Run</button>
           )}
+          <button onClick={onSlip} style={{ background:'none', border:'1px solid var(--kk-green)', color:'var(--kk-green)', borderRadius:3, padding:'3px 8px', fontSize:11, cursor:'pointer', fontFamily:'var(--display)' }}>🖨 Slip</button>
           <button onClick={() => onEdit(s)} style={{ background:'var(--kk-green)', border:'none', color:'#fff', borderRadius:3, padding:'3px 8px', fontSize:11, cursor:'pointer', fontFamily:'var(--display)' }}>Edit</button>
           <button onClick={() => onDelete(s.id, s.product_code)} style={{ background:'none', border:'1px solid var(--red)', color:'var(--red)', borderRadius:3, padding:'3px 8px', fontSize:11, cursor:'pointer', fontFamily:'var(--display)' }}>Del</button>
         </div>
